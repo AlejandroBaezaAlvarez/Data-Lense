@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------
+# Unity generated / machine-local folders
+# ---------------------------------------------------------------
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# Asset meta data should only be ignored when the corresponding asset is also ignored
+!/[Aa]ssets/**/*.meta
+
+# ---------------------------------------------------------------
+# Visual Studio / Rider / VS Code
+# ---------------------------------------------------------------
+/.vs/
+/.vscode/
+/.idea/
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# ---------------------------------------------------------------
+# Build artefacts
+# ---------------------------------------------------------------
+*.apk
+*.aab
+*.unitypackage
+*.app
+ExportedObj/
+crashlytics-build.properties
+/[Aa]ssets/[Ss]treamingAssets/aa.meta
+/[Aa]ssets/[Ss]treamingAssets/aa/*
+
+# Android / Gradle scratch space used by Unity
+/.utmp/
+/[Qq]CAR/
+
+# ---------------------------------------------------------------
+# Tooling caches
+# ---------------------------------------------------------------
+.ruff_cache/
+__pycache__/
+*.pyc
+
+# ---------------------------------------------------------------
+# Accidental artefacts
+# ---------------------------------------------------------------
+# Created on Windows when a command redirects to "nul" by mistake
+nul
