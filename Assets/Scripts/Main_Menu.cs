@@ -20,6 +20,11 @@ public class Main_Menu : MonoBehaviour
     public GameObject canvas;
     public DataProcessor dataProcessor;
     public TMP_Text loadedFileText;
+    // Hidden until the preprocess panel shows up, so both appear together.
+    // Left empty, it is found as the button wired to OnFileSelected.
+    public GameObject selectFileButton;
+    // How long the intro animation lasts; the button waits this long to show up.
+    public float introAnimationSeconds = 2.0f;
 
     private GameObject loadingIndicator;
     private bool isProcessing;
@@ -119,11 +124,12 @@ public class Main_Menu : MonoBehaviour
         ApplyInitialStates();
         PlaceLoadedFileTextOnTop();
         BuildPreprocessPanel();
-        if (preprocessCanvas != null)
-        {
-            preprocessCanvas.SetActive(false);
-            StartCoroutine(ShowPreprocessPanelAfterDelay(3.0f));
-        }
+        if (selectFileButton == null) selectFileButton = FindSelectFileButton();
+        // The button waits for the intro animation to finish whether or not the
+        // preprocess panel was built; it used to be hidden only when it was.
+        if (preprocessCanvas != null) preprocessCanvas.SetActive(false);
+        if (selectFileButton != null) selectFileButton.SetActive(false);
+        StartCoroutine(ShowPreprocessPanelAfterDelay(introAnimationSeconds));
         if (dataProcessor != null)
         {
             dataProcessor.OnDataProcessed -= RefreshTargetOptions;
@@ -136,10 +142,19 @@ public class Main_Menu : MonoBehaviour
     private IEnumerator ShowPreprocessPanelAfterDelay(float delay)
     {
         yield return new WaitForSeconds(delay);
+        if (selectFileButton != null) selectFileButton.SetActive(true);
         if (preprocessCanvas != null && (vuforiaStuff == null || !vuforiaStuff.activeInHierarchy))
         {
             preprocessCanvas.SetActive(true);
         }
+    }
+
+    private GameObject FindSelectFileButton()
+    {
+        foreach (Button b in FindObjectsByType<Button>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            for (int i = 0; i < b.onClick.GetPersistentEventCount(); i++)
+                if (b.onClick.GetPersistentMethodName(i) == nameof(OnFileSelected)) return b.gameObject;
+        return null;
     }
 
     /// <summary>

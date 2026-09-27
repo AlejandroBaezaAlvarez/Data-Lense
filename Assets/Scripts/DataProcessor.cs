@@ -162,6 +162,10 @@ public class DataProcessor : MonoBehaviour
     public Dictionary<string, ImputeMethod> ImputationInfo { get; private set; } = new Dictionary<string, ImputeMethod>();
     public Dictionary<string, List<int>> OutlierInfo { get; private set; } = new Dictionary<string, List<int>>();
 
+    // Numeric columns where the IQR rule is meaningless: binary columns and columns
+    // whose IQR is 0 (e.g. mostly zeros), where every non-mode value would be flagged.
+    public HashSet<string> OutlierNotApplicable { get; private set; } = new HashSet<string>();
+
     // Rows flagged by the Isolation Forest: anomalous in the COMBINATION of the
     // numeric columns, not in any single one. Deliberately kept out of
     // OutlierInfo, whose keys are column names and which GenerateReport and
@@ -196,6 +200,9 @@ public class DataProcessor : MonoBehaviour
     // Original category text of the synthetic rows, per encoded column (the
     // counterpart of CategoricalText), so their labels read like the real rows'.
     private readonly Dictionary<string, string[]> syntheticCategoricalText = new Dictionary<string, string[]>();
+    // The synthetic rows' numeric values before normalization, per column (the
+    // counterpart of RawNumericData), for callers that train in original units.
+    private readonly Dictionary<string, double[]> syntheticRawNumeric = new Dictionary<string, double[]>();
 
     public string DataQualityReport { get; private set; }
 
@@ -357,6 +364,7 @@ public class DataProcessor : MonoBehaviour
         MissingClassification.Clear();
         ImputationInfo.Clear();
         OutlierInfo.Clear();
+        OutlierNotApplicable.Clear();
         IsolationForestOutlierRows.Clear();
         isolationForestFeatureCount = 0;
         CategoricalData.Clear();
@@ -642,6 +650,7 @@ public class DataProcessor : MonoBehaviour
     private void DetectOutliers(HashSet<int> trainSet, HashSet<string> restrictTo = null)
     {
         OutlierInfo.Clear();
+        OutlierNotApplicable.Clear();
         foreach (string col in Columns)
         {
             if (restrictTo != null && !restrictTo.Contains(col)) continue;
@@ -668,6 +677,11 @@ public class DataProcessor : MonoBehaviour
             double q1 = Percentile(vals, 0.25);
             double q3 = Percentile(vals, 0.75);
             double iqr = q3 - q1;
+            if (iqr <= 1e-12 || vals.Distinct().Take(3).Count() <= 2)
+            {
+                OutlierNotApplicable.Add(col);
+                continue;
+            }
             double low = q1 - outlierIqrK * iqr;
             double high = q3 + outlierIqrK * iqr;
 
@@ -1542,6 +1556,7 @@ public class DataProcessor : MonoBehaviour
     private void CaptureRawNumericData()
     {
         RawNumericData.Clear();
+        syntheticRawNumeric.Clear();
         foreach (string col in Columns)
         {
             if (IsIdColumn(col) || IsUpdateColumn(col)) continue;
@@ -1554,6 +1569,14 @@ public class DataProcessor : MonoBehaviour
                 arr[r] = TryParseNumber(v, out double d) ? d : 0.0;
             }
             RawNumericData[col] = arr;
+
+            if (syntheticTrainRows.Count > 0)
+            {
+                var synth = new double[syntheticTrainRows.Count];
+                for (int s = 0; s < syntheticTrainRows.Count; s++)
+                    synth[s] = TryParseNumber(GetCell(syntheticTrainRows[s], col).Trim(), out double d) ? d : 0.0;
+                syntheticRawNumeric[col] = synth;
+            }
         }
     }
 
@@ -1798,6 +1821,22 @@ public class DataProcessor : MonoBehaviour
     }
 
     /// <summary>
+    /// Column <see cref="GetChronologicalOrder"/> sorts by: the configured
+    /// <see cref="updateColumn"/> when the file has it, otherwise the first column
+    /// detected as <see cref="ColumnType.DateTime"/>. Without the fallback a file
+    /// whose date column is called "timestamp" instead of "fecha" had no time axis
+    /// at all, and the trend/prediction views plotted rows in arbitrary order.
+    /// </summary>
+    public string GetChronologicalColumn()
+    {
+        string configured = ResolveColumnName(updateColumn);
+        if (configured != null) return configured;
+        foreach (string col in Columns)
+            if (ColumnTypes.TryGetValue(col, out ColumnType t) && t == ColumnType.DateTime) return col;
+        return null;
+    }
+
+    /// <summary>
     /// Row indices sorted by the configured date column, or null when there is no
     /// usable one.
     /// <para>
@@ -1810,7 +1849,7 @@ public class DataProcessor : MonoBehaviour
     /// </summary>
     public int[] GetChronologicalOrder()
     {
-        string dateCol = ResolveColumnName(updateColumn);
+        string dateCol = GetChronologicalColumn();
         if (dateCol == null || Rows.Count == 0) return null;
 
         var keys = new double[Rows.Count];
@@ -1855,6 +1894,70 @@ public class DataProcessor : MonoBehaviour
             return c != 0 ? c : a.CompareTo(b);
         });
         return order;
+    }
+
+    /// <summary>
+    /// Days between the earliest and latest value of the chronological column, or
+    /// false when that column is not made of real dates (a numeric "version" axis
+    /// has no calendar, so a per-day rate would be meaningless) or spans no time.
+    /// </summary>
+    public bool TryGetChronologicalSpanDays(out double days)
+    {
+        days = 0;
+        string dateCol = GetChronologicalColumn();
+        if (dateCol == null || Rows.Count < 2) return false;
+
+        long min = long.MaxValue, max = long.MinValue;
+        int parsed = 0;
+        foreach (Dictionary<string, object> row in Rows)
+        {
+            string v = GetCell(row, dateCol).Trim();
+            if (!DateTime.TryParse(v, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime dt)) continue;
+            parsed++;
+            if (dt.Ticks < min) min = dt.Ticks;
+            if (dt.Ticks > max) max = dt.Ticks;
+        }
+        // Same 80% bar GetChronologicalOrder uses to call a column a time axis.
+        if (parsed < Rows.Count * 0.8 || max <= min) return false;
+        days = TimeSpan.FromTicks(max - min).TotalDays;
+        return true;
+    }
+
+    /// <summary>
+    /// Axis labels for the chronological column: one per entry of
+    /// <paramref name="positions"/>, each a position in <paramref name="order"/>
+    /// (the array from <see cref="GetChronologicalOrder"/>). Dates print as
+    /// "yyyy-MM-dd", with "HH:mm" added to all of them when any carries a time of
+    /// day, so the ticks of one axis never mix formats. Values that are not dates
+    /// (a numeric "version" axis, or the unparseable rows sorted to the end) print
+    /// as stored. Null when there is no chronological column or the order does not
+    /// cover the current rows.
+    /// </summary>
+    public string[] GetChronologicalLabels(int[] order, params int[] positions)
+    {
+        string dateCol = GetChronologicalColumn();
+        if (dateCol == null || order == null || order.Length != Rows.Count || positions == null) return null;
+
+        var raw = new string[positions.Length];
+        var dates = new DateTime?[positions.Length];
+        bool anyTime = false;
+        for (int i = 0; i < positions.Length; i++)
+        {
+            int p = Math.Max(0, Math.Min(order.Length - 1, positions[i]));
+            raw[i] = GetCell(Rows[order[p]], dateCol).Trim();
+            if (DateTime.TryParse(raw[i], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime dt))
+            {
+                dates[i] = dt;
+                if (dt.TimeOfDay != TimeSpan.Zero) anyTime = true;
+            }
+        }
+
+        string fmt = anyTime ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd";
+        var labels = new string[positions.Length];
+        for (int i = 0; i < positions.Length; i++)
+            labels[i] = dates[i].HasValue ? dates[i].Value.ToString(fmt, CultureInfo.InvariantCulture)
+                      : raw[i].Length > 0 ? raw[i] : "(no date)";
+        return labels;
     }
 
     /// <summary>
@@ -2063,6 +2166,7 @@ public class DataProcessor : MonoBehaviour
         balancedRealTrainRows.Clear();
         syntheticTrainRows.Clear();
         syntheticCategoricalText.Clear();
+        syntheticRawNumeric.Clear();
     }
 
     /// <summary>
@@ -2072,9 +2176,11 @@ public class DataProcessor : MonoBehaviour
     /// null when there is none for <paramref name="target"/> (no resampling
     /// method, ClassWeights, or a tree predicting another column): the caller
     /// then trains on the real training rows. Samples missing a feature column
-    /// are skipped.
+    /// are skipped. With <paramref name="originalUnits"/> the features come in
+    /// the RawNumericData space instead, i.e. before normalization.
     /// </summary>
-    public List<(double[] features, string label)> GetBalancedTrainingSamples(string[] featureColumns, string target)
+    public List<(double[] features, string label)> GetBalancedTrainingSamples(string[] featureColumns, string target,
+        bool originalUnits = false)
     {
         if (!HasBalancedTraining || featureColumns == null || !IsTargetColumn(target?.Trim())) return null;
         if (featureColumns.Any(f => !NumericData.ContainsKey(f))) return null;
@@ -2085,7 +2191,7 @@ public class DataProcessor : MonoBehaviour
             var feat = new double[featureColumns.Length];
             for (int fi = 0; fi < featureColumns.Length; fi++)
             {
-                double[] arr = NumericData[featureColumns[fi]];
+                double[] arr = originalUnits ? GetDisplayValues(featureColumns[fi]) : NumericData[featureColumns[fi]];
                 feat[fi] = r < arr.Length ? arr[r] : 0.0;
             }
             result.Add((feat, GetCategoryLabel(target, r)));
@@ -2097,7 +2203,12 @@ public class DataProcessor : MonoBehaviour
             // Same parse as BuildDataArrays, so a synthetic value and a real one
             // land on the same scale.
             for (int fi = 0; fi < featureColumns.Length; fi++)
-                feat[fi] = TryParseNumber(GetCell(row, featureColumns[fi]).Trim(), out double d) ? d : 0.0;
+            {
+                if (originalUnits && syntheticRawNumeric.TryGetValue(featureColumns[fi], out double[] raw) && s < raw.Length)
+                    feat[fi] = raw[s];
+                else
+                    feat[fi] = TryParseNumber(GetCell(row, featureColumns[fi]).Trim(), out double d) ? d : 0.0;
+            }
             string label = syntheticCategoricalText.TryGetValue(target, out string[] txt) && s < txt.Length
                 ? txt[s] ?? ""
                 : GetCell(row, target);
@@ -2224,9 +2335,11 @@ public class DataProcessor : MonoBehaviour
             sb.AppendLine("  " + col + ": " + t + "  nulls=" + miss.ToString("0.0") + "%  (" + mt + ")" + how);
         }
 
-        sb.AppendLine("\n-- Outliers per numeric column --");
+        sb.AppendLine("\n-- Outliers per numeric column (train rows) --");
         foreach (KeyValuePair<string, List<int>> kv in OutlierInfo)
-            sb.AppendLine("  " + kv.Key + ": " + kv.Value.Count + " outliers");
+            sb.AppendLine("  " + kv.Key + ": " + kv.Value.Count + " outliers (train rows)");
+        foreach (string col in OutlierNotApplicable)
+            sb.AppendLine("  " + col + ": no aplicable (binary or IQR = 0)");
 
         if (useIsolationForest)
             sb.AppendLine("-- Multivariate anomalies (Isolation Forest): " +

@@ -816,65 +816,7 @@ public class JointDistributionVisualizer : MonoBehaviour, IDataVisualizer
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("QualityToggle");
-        var canvas = qualityToggleCanvas.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 60;
-        var scaler = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920, 1080);
-        scaler.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-        var rowGO = new GameObject("QualityRow");
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.AddComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0f, 0f);
-        rowRT.anchorMax = new Vector2(0f, 0f);
-        rowRT.pivot = new Vector2(0f, 0f);
-        rowRT.anchoredPosition = new Vector2(20f, 20f);
-        rowRT.sizeDelta = new Vector2(360f, 42f);
-        var rowImg = rowGO.AddComponent<Image>();
-        rowImg.color = new Color(0.12f, 0.12f, 0.17f, 0.92f);
-        rowImg.raycastTarget = true;
-        var tgGO = new GameObject("Toggle");
-        tgGO.transform.SetParent(rowGO.transform, false);
-        var tgRT = tgGO.AddComponent<RectTransform>();
-        tgRT.anchorMin = new Vector2(0f, 0.5f);
-        tgRT.anchorMax = new Vector2(0f, 0.5f);
-        tgRT.pivot = new Vector2(0f, 0.5f);
-        tgRT.anchoredPosition = new Vector2(14f, 0f);
-        tgRT.sizeDelta = new Vector2(32f, 32f);
-        var bg = tgGO.AddComponent<Image>();
-        bg.color = new Color(0.9f, 0.9f, 0.9f, 1f);
-        var chkGO = new GameObject("Checkmark");
-        chkGO.transform.SetParent(tgGO.transform, false);
-        var chkRT = chkGO.AddComponent<RectTransform>();
-        chkRT.anchorMin = Vector2.zero;
-        chkRT.anchorMax = Vector2.one;
-        chkRT.sizeDelta = Vector2.zero;
-        chkRT.anchoredPosition = Vector2.zero;
-        var chk = chkGO.AddComponent<Image>();
-        chk.color = Color.green;
-        var toggle = tgGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg;
-        toggle.graphic = chk;
-        toggle.isOn = false;
-        var lblGO = new GameObject("Label");
-        lblGO.transform.SetParent(rowGO.transform, false);
-        var lblRT = lblGO.AddComponent<RectTransform>();
-        lblRT.anchorMin = new Vector2(0f, 0f);
-        lblRT.anchorMax = new Vector2(1f, 1f);
-        lblRT.pivot = new Vector2(0f, 0.5f);
-        lblRT.anchoredPosition = new Vector2(52f, 0f);
-        lblRT.sizeDelta = new Vector2(-58f, 0f);
-        var lbl = lblGO.AddComponent<TextMeshProUGUI>();
-        lbl.text = "Dataset quality";
-        lbl.fontSize = 20;
-        lbl.alignment = TextAlignmentOptions.Left;
-        lbl.color = Color.white;
-        lbl.raycastTarget = false;
-        if (TMP_Settings.defaultFontAsset != null) lbl.font = TMP_Settings.defaultFontAsset;
-        toggle.onValueChanged.AddListener(OnQualityToggle);
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("QualityToggle", false, OnQualityToggle);
     }
 
     private void DestroyQualityToggle()

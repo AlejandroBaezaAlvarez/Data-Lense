@@ -576,7 +576,9 @@ public class TrendVisualizer : MonoBehaviour, IDataVisualizer
             return;
         }
 
-        double[] valoresRaw = dataProcessor.NumericData[columnToAnalyze];
+        // Original units: with Normalize on NumericData holds Z-scores, and every
+        // tick, marker and the header mean/median read as -1.7..1.7.
+        double[] valoresRaw = dataProcessor.GetDisplayValues(columnToAnalyze);
         if (valoresRaw == null || valoresRaw.Length == 0) { Debug.LogWarning("Columna vacía, abortando render."); return; }
         if (valoresRaw.Length < 2) return;
 
@@ -588,6 +590,8 @@ public class TrendVisualizer : MonoBehaviour, IDataVisualizer
         isChronological = timeOrder != null;
         valoresRaw = DataProcessor.ApplyOrder(valoresRaw, timeOrder);
 
+        // Only drives the "| normalized data" note; the values drawn and printed
+        // are in original units, so FormatSmart gets `false`.
         bool normalized = dataProcessor != null && dataProcessor.normalizeData;
 
         // ── Adapt to data size: downsample by averaging so the curve never gets overcrowded ──
@@ -699,11 +703,11 @@ public class TrendVisualizer : MonoBehaviour, IDataVisualizer
         if (idxMax == n - 1) fineIdxMax = puntosFinos.Count - 1;
         if (idxMin == n - 1) fineIdxMin = puntosFinos.Count - 1;
 
-        maxMarkerGo = CreateMarker(puntosBase[idxMax], colorMarkerHigh, "Max: " + VisualizerUX.FormatSmart(valores[idxMax], normalized));
+        maxMarkerGo = CreateMarker(puntosBase[idxMax], colorMarkerHigh, "Max: " + VisualizerUX.FormatSmart(valores[idxMax], false));
         maxLabelRt = activeLabels.Count > 0 ? activeLabels[activeLabels.Count - 1].label : null;
         if (idxMin != idxMax)
         {
-            minMarkerGo = CreateMarker(puntosBase[idxMin], colorMarkerLow, "Min: " + VisualizerUX.FormatSmart(valores[idxMin], normalized));
+            minMarkerGo = CreateMarker(puntosBase[idxMin], colorMarkerLow, "Min: " + VisualizerUX.FormatSmart(valores[idxMin], false));
             minLabelRt = activeLabels.Count > 0 ? activeLabels[activeLabels.Count - 1].label : null;
         }
         SetMarkerVisible(maxMarkerGo, maxLabelRt, false);
@@ -716,20 +720,28 @@ public class TrendVisualizer : MonoBehaviour, IDataVisualizer
         // when the column happens to be symmetric. The real mean and median are in
         // the header below, computed on the full series.
         double axisMid = p5 + 0.5 * rangeRobust;
-        CreateTick(new Vector3(-footprint / 2f, 0.02f, 0.12f), "Row 1");
         // X ticks name real rows. The middle one used to print the resampled index
         // over the raw total ("Row 61/8400"), two different units in one label.
-        CreateTick(new Vector3(0f, 0.02f, 0.12f), "Row " + (valoresRaw.Length / 2 + 1));
-        CreateTick(new Vector3(footprint / 2f, 0.02f, 0.12f), "Row " + valoresRaw.Length
-            + (valoresRaw.Length != n ? " (" + n + " points, each an average)" : ""));
-        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f, 0f), "Low " + VisualizerUX.FormatSmart(p5, normalized));
-        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f + 0.5f * heightScale, 0f), "Mid " + VisualizerUX.FormatSmart(axisMid, normalized));
-        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f + heightScale, 0f), "High " + VisualizerUX.FormatSmart(p95, normalized));
+        // On a date axis they name the date instead: the first, the one at the
+        // centre of the axis and the last row of the sorted series.
+        int lastRow = valoresRaw.Length - 1;
+        string[] dateTicks = isChronological
+            ? dataProcessor.GetChronologicalLabels(timeOrder, 0, Mathf.RoundToInt(lastRow * 0.5f), lastRow)
+            : null;
+        string averagedNote = valoresRaw.Length != n ? " (" + n + " points, each an average)" : "";
+        CreateTick(new Vector3(-footprint / 2f, 0.02f, 0.12f), dateTicks != null ? dateTicks[0] : "Row 1");
+        CreateTick(new Vector3(0f, 0.02f, 0.12f), dateTicks != null ? dateTicks[1] : "Row " + (valoresRaw.Length / 2 + 1));
+        CreateTick(new Vector3(footprint / 2f, 0.02f, 0.12f),
+            (dateTicks != null ? dateTicks[2] : "Row " + valoresRaw.Length) + averagedNote);
+        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f, 0f), "Low " + VisualizerUX.FormatSmart(p5, false));
+        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f + 0.5f * heightScale, 0f), "Mid " + VisualizerUX.FormatSmart(axisMid, false));
+        CreateTick(new Vector3(-footprint / 2f - 0.12f, 0.05f + heightScale, 0f), "High " + VisualizerUX.FormatSmart(p95, false));
         CreateTick(new Vector3(0f, 0.05f + heightScale + 0.32f, 0f),
-            VisualizerUX.Header(columnToAnalyze, valoresRaw.Length, valoresRaw.Average(), VisualizerUX.Median(valoresRaw), normalized)
-            + VisualizerUX.OrderNote(isChronological, dataProcessor != null ? dataProcessor.updateColumn : null)
+            VisualizerUX.Header(columnToAnalyze, valoresRaw.Length, valoresRaw.Average(), VisualizerUX.Median(valoresRaw), false)
+            + VisualizerUX.OrderNote(isChronological, dataProcessor != null ? dataProcessor.GetChronologicalColumn() : null)
             + VisualizerUX.LowCardinalityNote(VisualizerUX.CountDistinct(valoresRaw, 3),
-                                              n > 0 ? valoresRaw.Length / n : 1));
+                                              n > 0 ? valoresRaw.Length / n : 1)
+            + (normalized ? " | normalized data" : ""));
         CreateTick(new Vector3(footprint * 0.5f, 0.05f + heightScale + 0.18f, 0f),
             valoresRaw.Length != n
                 ? string.Format("Average of {0} to {1} points | clipped scale, extremes at edge | color = progress, not value", valoresRaw.Length, n)
@@ -911,65 +923,7 @@ public class TrendVisualizer : MonoBehaviour, IDataVisualizer
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("QualityToggle");
-        var canvas = qualityToggleCanvas.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 60;
-        var scaler = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920, 1080);
-        scaler.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-        var rowGO = new GameObject("QualityRow");
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.AddComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0f, 0f);
-        rowRT.anchorMax = new Vector2(0f, 0f);
-        rowRT.pivot = new Vector2(0f, 0f);
-        rowRT.anchoredPosition = new Vector2(20f, 20f);
-        rowRT.sizeDelta = new Vector2(360f, 42f);
-        var rowImg = rowGO.AddComponent<Image>();
-        rowImg.color = new Color(0.12f, 0.12f, 0.17f, 0.92f);
-        rowImg.raycastTarget = true;
-        var tgGO = new GameObject("Toggle");
-        tgGO.transform.SetParent(rowGO.transform, false);
-        var tgRT = tgGO.AddComponent<RectTransform>();
-        tgRT.anchorMin = new Vector2(0f, 0.5f);
-        tgRT.anchorMax = new Vector2(0f, 0.5f);
-        tgRT.pivot = new Vector2(0f, 0.5f);
-        tgRT.anchoredPosition = new Vector2(14f, 0f);
-        tgRT.sizeDelta = new Vector2(32f, 32f);
-        var bg = tgGO.AddComponent<Image>();
-        bg.color = new Color(0.9f, 0.9f, 0.9f, 1f);
-        var chkGO = new GameObject("Checkmark");
-        chkGO.transform.SetParent(tgGO.transform, false);
-        var chkRT = chkGO.AddComponent<RectTransform>();
-        chkRT.anchorMin = Vector2.zero;
-        chkRT.anchorMax = Vector2.one;
-        chkRT.sizeDelta = Vector2.zero;
-        chkRT.anchoredPosition = Vector2.zero;
-        var chk = chkGO.AddComponent<Image>();
-        chk.color = Color.green;
-        var toggle = tgGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg;
-        toggle.graphic = chk;
-        toggle.isOn = false;
-        var lblGO = new GameObject("Label");
-        lblGO.transform.SetParent(rowGO.transform, false);
-        var lblRT = lblGO.AddComponent<RectTransform>();
-        lblRT.anchorMin = new Vector2(0f, 0f);
-        lblRT.anchorMax = new Vector2(1f, 1f);
-        lblRT.pivot = new Vector2(0f, 0.5f);
-        lblRT.anchoredPosition = new Vector2(52f, 0f);
-        lblRT.sizeDelta = new Vector2(-58f, 0f);
-        var lbl = lblGO.AddComponent<TextMeshProUGUI>();
-        lbl.text = "Dataset quality";
-        lbl.fontSize = 20;
-        lbl.alignment = TextAlignmentOptions.Left;
-        lbl.color = Color.white;
-        lbl.raycastTarget = false;
-        if (TMP_Settings.defaultFontAsset != null) lbl.font = TMP_Settings.defaultFontAsset;
-        toggle.onValueChanged.AddListener(OnQualityToggle);
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("QualityToggle", false, OnQualityToggle);
     }
 
     private void DestroyQualityToggle()

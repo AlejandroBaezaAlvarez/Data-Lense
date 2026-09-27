@@ -47,12 +47,17 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
     public float minNodeHeight = 0.02f;
 
     [Header("Tubes")]
-    // Radius is proportional to the flow (see Render), so minTubeRadius is only a
-    // visibility floor for the thinnest ribbons, not the base of the scale. It used
-    // to be the low end of a Lerp, which at the scene's 0.0518/0.2 drew a flow worth
-    // 1% of the largest at 26% of the largest width.
-    [Range(0.002f, 0.10f)] public float minTubeRadius = 0.006f;
-    [Range(0.010f, 0.20f)] public float maxTubeRadius = 0.09f;
+    // Thickness is measured in the same units as the node heights: the tubes leaving
+    // a node are stacked along its height and together fill it, which is what makes
+    // a Sankey readable. The old independent maxTubeRadius (0.2 in the scene) drew
+    // the biggest flow at a 0.4 diameter against 0.14-wide nodes. It is gone on
+    // purpose, so that serialized value can no longer come back.
+    [Tooltip("Diameter cap for the thickest tube, as a fraction of the node width. " +
+             "Below 1 the tubes always stay inside the node bars they connect.")]
+    [Range(0.2f, 1f)] public float maxTubeWidthOfNode = 0.8f;
+    [Tooltip("Visibility floor for the thinnest flows. Keep it small: the larger it " +
+             "is, the more it flatters the smallest flows.")]
+    [Range(0.002f, 0.05f)] public float minTubeRadius = 0.006f;
     public int   tubeSegments = 16;
     public float tubeOpacity  = 0.9f;
 
@@ -115,6 +120,8 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
     private Transform contentRoot;
     // Largest node total in the current diagram; every node is sized against it.
     private double maxNodeTotal;
+    // Side of the square node bars (X and Z); tube thickness is capped against it.
+    private const float NodeWidth = 0.14f;
 
     // node data
     private class NodeData
@@ -135,6 +142,8 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
         public double     weight;
         public Color      color;
         public GameObject tubeGo;
+        public Mesh       tubeMesh;
+        public int[]      tubeTris;   // full index list, revealed ring by ring
         public float      animDelay;
         public QuadBezier curve;
     }
@@ -773,43 +782,68 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
         }
 
         // ── Spawn tubes ────────────────────────────────────────────────────
-        int flowIdx = 0;
+        var visible = new List<(string s, string t, double w, NodeData src, NodeData tgt)>();
         foreach (var kv in matrix)
         {
-            string s = kv.Key.Item1, t = kv.Key.Item2;
-            if (!srcLabels.Contains(s) || !tgtLabels.Contains(t)) continue;
+            var srcNd = srcNodes.FirstOrDefault(n => n.label == kv.Key.Item1);
+            var tgtNd = tgtNodes.FirstOrDefault(n => n.label == kv.Key.Item2);
+            if (srcNd != null && tgtNd != null) visible.Add((kv.Key.Item1, kv.Key.Item2, kv.Value, srcNd, tgtNd));
+        }
+        double maxFlowShown = visible.Count > 0 ? visible.Max(v => v.w) : maxFlow;
 
-            var srcNd = srcNodes.FirstOrDefault(n => n.label == s);
-            var tgtNd = tgtNodes.FirstOrDefault(n => n.label == t);
-            if (srcNd == null || tgtNd == null) continue;
+        // One scale for every tube: diameter = weight * unit. Taking the node-height
+        // scale means the tubes leaving a node add up to at most its height, so they
+        // stack inside the bar; the second bound keeps the thickest tube narrower than
+        // the bar itself when a single flow dominates.
+        float unit = Mathf.Min(
+            maxNodeTotal > 0 ? maxNodeHeight / (float)maxNodeTotal : 0f,
+            maxFlowShown > 0 ? maxTubeWidthOfNode * NodeWidth / (float)maxFlowShown : 0f);
+        var diameters = visible.Select(v => Mathf.Max(minTubeRadius * 2f, (float)v.w * unit)).ToList();
 
-            double w = kv.Value;
-            float normW = (float)(w / maxFlow);
-            // Proportional, not an affine ramp: "width = quantity" is the whole grammar
-            // of a Sankey, and Lerp(min, max, normW) gave the thinnest flows a width they
-            // had not earned. minTubeRadius is now only a floor for visibility.
-            float tubeR = Mathf.Max(minTubeRadius, maxTubeRadius * Mathf.Clamp01(normW));
+        // Tube ends are stacked along each node's height, centred on it, instead of all
+        // entering at the node centre where they merged into one blob. Outgoing tubes
+        // are ordered by where they land and incoming ones by where they come from, so
+        // neighbouring tubes run side by side instead of crossing at the node.
+        var srcEndY = new float[visible.Count];
+        var tgtEndY = new float[visible.Count];
+        foreach (var grp in Enumerable.Range(0, visible.Count).GroupBy(i => visible[i].src))
+            StackEnds(grp.OrderBy(i => tgtNodes.IndexOf(visible[i].tgt)).ToList(), diameters, grp.Key.position.y, srcEndY);
+        foreach (var grp in Enumerable.Range(0, visible.Count).GroupBy(i => visible[i].tgt))
+            StackEnds(grp.OrderBy(i => srcNodes.IndexOf(visible[i].src)).ToList(), diameters, grp.Key.position.y, tgtEndY);
+
+        int flowIdx = 0;
+        for (int vi = 0; vi < visible.Count; vi++)
+        {
+            string s = visible[vi].s, t = visible[vi].t;
+            var srcNd = visible[vi].src;
+            var tgtNd = visible[vi].tgt;
+            double w = visible[vi].w;
+            float tubeR = diameters[vi] * 0.5f;
 
             Color flowColor = Color.Lerp(srcNd.color, tgtNd.color, 0.4f);
-            // arc lifts up (+Y) while flowing from source row to target row along Z
+            // arc lifts up (+Y) while flowing from source row to target row along Z;
+            // the apex keeps the tube's offset in the stack so stacked tubes stay parallel.
+            Vector3 p0 = new Vector3(srcNd.position.x, srcEndY[vi], srcNd.position.z);
+            Vector3 p2 = new Vector3(tgtNd.position.x, tgtEndY[vi], tgtNd.position.z);
             var mid = new Vector3(srcNd.position.x * 0.4f + tgtNd.position.x * 0.6f,
-                rowY + 0.35f, 0f);
-            var curve = new QuadBezier(srcNd.position, mid, tgtNd.position);
+                rowY + 0.35f + ((p0.y - rowY) + (p2.y - rowY)) * 0.5f, 0f);
+            var curve = new QuadBezier(p0, mid, p2);
 
-            // tube using LineRenderer (no CapsuleGeometry needed)
+            // Solid mesh tube in contentRoot's local space. The LineRenderer it replaces
+            // kept its width in world units while contentRoot is scaled down to fit, and
+            // used a semi-transparent sprite shader, so the flows were barely visible and
+            // their relative thickness could not be read.
             var tubeGo = new GameObject("Flow_" + s + "_" + t);
             tubeGo.transform.SetParent(contentRoot, false);
-            var lr = tubeGo.AddComponent<LineRenderer>();
-            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color");
-            lr.material = VisualizerUX.CreateMaterial(sh);
-            Color tc = flowColor; tc.a = 0f; lr.material.color = tc;
-            lr.useWorldSpace = false;
-            lr.numCapVertices = 8; lr.numCornerVertices = 8;
-            lr.startWidth = tubeR * 2f; lr.endWidth = tubeR * 2f;
-
-            int pts = tubeSegments;
-            lr.positionCount = pts;
-            for (int p = 0; p < pts; p++) lr.SetPosition(p, curve.Point(p / (float)(pts - 1)));
+            int[] tubeTris;
+            Mesh tubeMesh = BuildTubeMesh(curve, tubeR, Mathf.Max(8, tubeSegments), 14, out tubeTris);
+            tubeMesh.SetTriangles(new int[0], 0);
+            tubeGo.AddComponent<MeshFilter>().sharedMesh = tubeMesh;
+            var tubeMat = VisualizerUX.CreateMaterial(srcNd.go.GetComponent<Renderer>().sharedMaterial);
+            tubeMat.color = flowColor;
+            if (tubeMat.HasProperty("_EmissionColor"))
+            { tubeMat.EnableKeyword("_EMISSION"); tubeMat.SetColor("_EmissionColor", flowColor * 0.3f); }
+            tubeGo.AddComponent<MeshRenderer>().material = tubeMat;
 
             spawned.Add(tubeGo);
 
@@ -817,7 +851,7 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
             var fd = new FlowData
             {
                 src = srcNd, tgt = tgtNd, weight = w,
-                color = flowColor, tubeGo = tubeGo,
+                color = flowColor, tubeGo = tubeGo, tubeMesh = tubeMesh, tubeTris = tubeTris,
                 animDelay = flowDelay, curve = curve
             };
             flows.Add(fd);
@@ -828,7 +862,8 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
                 var sph = GameObject.CreatePrimitive(PrimitiveType.Sphere);
                 Destroy(sph.GetComponent<SphereCollider>());
                 sph.transform.SetParent(contentRoot, false);
-                sph.transform.localScale = Vector3.one * particleSize;
+                // Just wider than the tube so it shows on a solid tube without dwarfing it.
+                sph.transform.localScale = Vector3.one * Mathf.Max(particleSize, tubeR * 2.3f);
                 var mat = VisualizerUX.CreateMaterial(sph.GetComponent<Renderer>().sharedMaterial);
                 Color pc = flowColor; pc.a = 0f; mat.color = pc;
                 if (mat.HasProperty("_EmissionColor"))
@@ -889,7 +924,7 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
         Destroy(go.GetComponent<BoxCollider>());
         go.transform.SetParent(contentRoot, false);
         go.transform.localPosition = pos + Vector3.down * 1.5f;
-        go.transform.localScale = new Vector3(0.14f, 0f, 0.14f);
+        go.transform.localScale = new Vector3(NodeWidth, 0f, NodeWidth);
 
         var mat = VisualizerUX.CreateMaterial(go.GetComponent<Renderer>().sharedMaterial);
         mat.color = col;
@@ -922,24 +957,88 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
             float lt = Mathf.Clamp01((Time.time - nd.animDelay) / nodeFadeDuration);
             float e  = 1f - Mathf.Pow(1f - lt, 3f);
             float h  = nd.height;
-            nd.go.transform.localScale    = new Vector3(0.14f, h * e, 0.14f);
+            nd.go.transform.localScale    = new Vector3(NodeWidth, h * e, NodeWidth);
             nd.go.transform.localPosition = Vector3.Lerp(nd.position + Vector3.down * 1.5f, nd.position, e);
             if (e < 1f) allDone = false;
         }
 
-        // tubes fade in
+        // tubes grow from source to target
         foreach (var fd in flows)
         {
-            if (fd.tubeGo == null) continue;
+            if (fd.tubeMesh == null || fd.tubeTris == null) continue;
             float lt = Mathf.Clamp01((Time.time - fd.animDelay) / tubeFadeDuration);
             float e  = lt * lt;
-            var lr = fd.tubeGo.GetComponent<LineRenderer>();
-            if (lr == null) continue;
-            Color c = lr.material.color; c.a = e * tubeOpacity; lr.material.color = c;
+            int quadsPerSpan = fd.tubeTris.Length / 6;
+            int shown = Mathf.RoundToInt(quadsPerSpan * e) * 6;
+            if (fd.tubeMesh.GetIndexCount(0) != shown)
+            {
+                var sub = new int[shown];
+                System.Array.Copy(fd.tubeTris, sub, shown);
+                fd.tubeMesh.SetTriangles(sub, 0);
+            }
             if (e < 1f) allDone = false;
         }
 
         if (allDone) isAnimating = false;
+    }
+
+    /// <summary>
+    /// Writes into <paramref name="endY"/> the height at which each flow in
+    /// <paramref name="ordered"/> meets its node: stacked top to bottom, touching,
+    /// and centred on <paramref name="centerY"/>.
+    /// </summary>
+    private static void StackEnds(List<int> ordered, List<float> diameters, float centerY, float[] endY)
+    {
+        float total = 0f;
+        foreach (int i in ordered) total += diameters[i];
+        float y = centerY + total * 0.5f;
+        foreach (int i in ordered)
+        {
+            endY[i] = y - diameters[i] * 0.5f;
+            y -= diameters[i];
+        }
+    }
+
+    /// <summary>
+    /// Closed tube of constant radius along the curve. Triangles are ordered ring
+    /// by ring from the source end, so a prefix of them draws a partial tube.
+    /// </summary>
+    private static Mesh BuildTubeMesh(QuadBezier curve, float radius, int rings, int sides, out int[] tris)
+    {
+        var verts = new Vector3[rings * (sides + 1)];
+        var norms = new Vector3[verts.Length];
+        for (int r = 0; r < rings; r++)
+        {
+            float u = r / (float)(rings - 1);
+            Vector3 c = curve.Point(u);
+            Vector3 tan = (curve.Point(Mathf.Min(1f, u + 0.01f)) - curve.Point(Mathf.Max(0f, u - 0.01f))).normalized;
+            Vector3 refAxis = Mathf.Abs(Vector3.Dot(tan, Vector3.up)) > 0.99f ? Vector3.right : Vector3.up;
+            Vector3 n = Vector3.Cross(tan, refAxis).normalized;
+            Vector3 b = Vector3.Cross(tan, n);
+            for (int k = 0; k <= sides; k++)
+            {
+                float a = k / (float)sides * Mathf.PI * 2f;
+                Vector3 dir = n * Mathf.Cos(a) + b * Mathf.Sin(a);
+                verts[r * (sides + 1) + k] = c + dir * radius;
+                norms[r * (sides + 1) + k] = dir;
+            }
+        }
+        tris = new int[(rings - 1) * sides * 6];
+        int ti = 0;
+        for (int r = 0; r < rings - 1; r++)
+            for (int k = 0; k < sides; k++)
+            {
+                int i0 = r * (sides + 1) + k, i1 = i0 + 1;
+                int j0 = i0 + sides + 1,      j1 = j0 + 1;
+                tris[ti++] = i0; tris[ti++] = i1; tris[ti++] = j0;
+                tris[ti++] = i1; tris[ti++] = j1; tris[ti++] = j0;
+            }
+        var mesh = new Mesh { name = "SankeyTube" };
+        mesh.vertices = verts;
+        mesh.normals  = norms;
+        mesh.triangles = tris;
+        mesh.RecalculateBounds();
+        return mesh;
     }
 
     private void UpdateParticles()
@@ -965,34 +1064,7 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("SankeyQualityToggle");
-        var canvas = qualityToggleCanvas.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay; canvas.sortingOrder = 60;
-        var scaler = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920, 1080); scaler.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-
-        var rowGO = new GameObject("Row", typeof(RectTransform));
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.GetComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0.5f, 0f); rowRT.anchorMax = new Vector2(0.5f, 0f);
-        rowRT.pivot = new Vector2(0.5f, 0f); rowRT.sizeDelta = new Vector2(280f, 48f);
-        rowRT.anchoredPosition = new Vector2(0f, 20f);
-
-        var bg = rowGO.AddComponent<Image>(); bg.color = new Color(0.10f, 0.10f, 0.16f, 0.92f);
-        var toggle = rowGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg; toggle.isOn = showQuality;
-
-        var lbl = CreateRect(rowRT, "Lbl");
-        lbl.anchorMin = Vector2.zero; lbl.anchorMax = Vector2.one;
-        lbl.sizeDelta = Vector2.zero; lbl.anchoredPosition = Vector2.zero;
-        var lblTxt = lbl.gameObject.AddComponent<TextMeshProUGUI>();
-        lblTxt.text = "Data quality view"; lblTxt.fontSize = 17;
-        lblTxt.alignment = TextAlignmentOptions.Center; lblTxt.color = Color.white;
-        AssignDefaultFont(lblTxt);
-
-        toggle.onValueChanged.AddListener(on =>
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("SankeyQualityToggle", showQuality, on =>
         {
             showQuality = on;
             foreach (var go in spawned) if (go != null) go.SetActive(!on);
@@ -1080,6 +1152,7 @@ public class SankeyVisualizer : MonoBehaviour, IDataVisualizer
     {
         isAnimating = false; animElapsed = 0f;
         showQuality = false;
+        foreach (var fd in flows) if (fd.tubeMesh != null) Destroy(fd.tubeMesh);
         srcNodes.Clear(); tgtNodes.Clear(); flows.Clear(); particles.Clear();
 
         VisualizerUX.DestroySpawned(spawned);

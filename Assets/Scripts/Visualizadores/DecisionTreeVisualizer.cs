@@ -149,6 +149,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
     private RectTransform  featuresSuggRt;
     private TMP_InputField activeSuggestionField;
     private TMP_InputField reactivateFieldInput;
+    private TMP_InputField caretEndField;
     private readonly List<GameObject> suggestionButtons  = new List<GameObject>();
     private readonly List<Image>      suggestionImages   = new List<Image>();
     private readonly List<string>     currentSuggestions = new List<string>();
@@ -250,8 +251,16 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         {
             reactivatePrompt = false;
             var target = reactivateFieldInput != null ? reactivateFieldInput : promptTargetInput;
-            if (target != null) { target.ActivateInputField(); target.caretPosition = target.text.Length; }
+            if (target != null) { target.ActivateInputField(); caretEndField = target; }
             reactivateFieldInput = null;
+        }
+        else if (caretEndField != null)
+        {
+            // ActivateInputField only takes effect in the field's LateUpdate, so the
+            // caret is moved one frame later; otherwise the next keystroke (the comma
+            // before a second feature) replaced the whole text.
+            if (caretEndField.isFocused) caretEndField.MoveTextEnd(false);
+            caretEndField = null;
         }
 
         // Tab: if suggestions are open accept the highlighted one (or the first),
@@ -351,8 +360,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         promptTargetInput = null; promptFeaturesInput = null; promptStatus = null;
         depthButtons.Clear();
         targetSuggRt = null; featuresSuggRt = null;
-        reactivatePrompt = false; reactivateFieldInput = null;
-        ClearSuggestions(); suggestionsContainer = null; activeSuggestionField = null;
+        reactivatePrompt = false; reactivateFieldInput = null; caretEndField = null;        ClearSuggestions(); suggestionsContainer = null; activeSuggestionField = null;
     }
 
     private void CancelPrompt() { isActiveViz = false; ClosePrompt(); onCancel?.Invoke(); }
@@ -541,6 +549,9 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         input.textComponent = txt; input.placeholder = ph; input.textViewport = taRt; input.text = value;
         input.customCaretColor = true; input.caretColor = new Color(0.55f, 0.75f, 1f);
         input.caretWidth = 3; input.caretBlinkRate = 0.85f;
+        // Refocusing after a suggestion must not select everything, or typing the
+        // next comma-separated feature wipes the ones already chosen.
+        input.onFocusSelectAll = false;
         return input;
     }
 
@@ -632,10 +643,13 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         }
         else if (activeSuggestionField == promptFeaturesInput)
         {
+            // The chosen column replaces the term being typed and the separator is
+            // added right away, ready for the next one; OnConfirm drops a trailing
+            // comma, so leaving it there costs nothing.
             var parts = promptFeaturesInput.text.Split(',').Select(s => s.Trim()).ToList();
             if (parts.Count > 0) parts[parts.Count - 1] = col;
             else parts.Add(col);
-            promptFeaturesInput.text = string.Join(", ", parts);
+            promptFeaturesInput.text = string.Join(", ", parts) + ", ";
         }
         ClearSuggestions(); reactivatePrompt = true; reactivateFieldInput = activeSuggestionField;
     }
@@ -703,6 +717,19 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         else
         {
             features = featRaw.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
+
+            // A repeated column adds nothing to the tree and inflates the feature
+            // count, so duplicates are removed and the user is told before training.
+            var repeated = features.GroupBy(f => f).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+            if (repeated.Count > 0)
+            {
+                features = features.Distinct().ToArray();
+                if (promptFeaturesInput != null) promptFeaturesInput.text = string.Join(", ", features);
+                ShowError($"Duplicate feature column(s) removed: {string.Join(", ", repeated)}. " +
+                          "Press Build tree again to train.");
+                return;
+            }
+
             foreach (string f in features)
                 if (!dataProcessor.NumericData.ContainsKey(f))
                 { ShowError($"Feature '{f}' not found or not numeric."); return; }
@@ -741,12 +768,19 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
 
     /// <summary>
     /// Class label of a row: the original category name when the column was
-    /// encoded, so leaves read "Turbine" instead of "2".
+    /// encoded, so leaves read "Turbine" instead of "2". A numeric target that the
+    /// pipeline normalized (any column but its own TARGET VARIABLE) reads its
+    /// original value, so classes are 0 / 1 and not -0.536549 / 1.861434.
     /// </summary>
     private string TargetLabel(string column, int rowIndex)
     {
         string label = dataProcessor.GetCategoryLabel(column, rowIndex);
-        return string.IsNullOrEmpty(label) ? "?" : label;
+        if (string.IsNullOrEmpty(label)) return "?";
+        if (!dataProcessor.CategoricalText.ContainsKey(column) && !dataProcessor.IsTargetColumn(column)
+            && dataProcessor.IsDisplayNormalized(column)
+            && dataProcessor.RawNumericData.TryGetValue(column, out double[] raw) && rowIndex < raw.Length)
+            return raw[rowIndex].ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+        return label;
     }
 
     // ── Decision Tree Training (C# — no external libraries) ───────────────────
@@ -1114,7 +1148,9 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
             for (int fi = 0; fi < featureColumns.Length; fi++)
             {
                 if (!dataProcessor.NumericData.ContainsKey(featureColumns[fi])) { valid = false; break; }
-                var arr = dataProcessor.NumericData[featureColumns[fi]];
+                // Original units: a tree does not need normalization, and this way
+                // the split thresholds read in the column's real units.
+                var arr = dataProcessor.GetDisplayValues(featureColumns[fi]);
                 feat[fi] = i < arr.Length ? arr[i] : 0.0;
             }
             if (!valid) continue;
@@ -1138,7 +1174,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         // the train accuracy and picking the minority class.
         List<Sample> realTrainSamples = samples;
         string balancedText = "";
-        var balanced = hasSplit ? dataProcessor.GetBalancedTrainingSamples(featureColumns, targetColumn) : null;
+        var balanced = hasSplit ? dataProcessor.GetBalancedTrainingSamples(featureColumns, targetColumn, originalUnits: true) : null;
         if (balanced != null && balanced.Count > 0)
         {
             samples = balanced.Select(b => new Sample
@@ -1858,35 +1894,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("QualityToggle");
-        var cvs = qualityToggleCanvas.AddComponent<Canvas>();
-        cvs.renderMode = RenderMode.ScreenSpaceOverlay; cvs.sortingOrder = 10;
-        var sc = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        sc.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        sc.referenceResolution = new Vector2(1920, 1080); sc.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-
-        var rowGO = new GameObject("Row", typeof(RectTransform));
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.GetComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0.5f, 0f); rowRT.anchorMax = new Vector2(0.5f, 0f);
-        rowRT.pivot = new Vector2(0.5f, 0f); rowRT.sizeDelta = new Vector2(280f, 48f);
-        rowRT.anchoredPosition = new Vector2(0f, 20f);
-
-        var bg = rowGO.AddComponent<Image>(); bg.color = new Color(0.10f, 0.10f, 0.16f, 0.92f);
-
-        var toggle = rowGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg; toggle.isOn = false;
-
-        var lbl = CreateRect(rowRT, "Lbl");
-        lbl.anchorMin = Vector2.zero; lbl.anchorMax = Vector2.one;
-        lbl.sizeDelta = Vector2.zero; lbl.anchoredPosition = Vector2.zero;
-        var lblTxt = lbl.gameObject.AddComponent<TextMeshProUGUI>();
-        lblTxt.text = "Data quality view"; lblTxt.fontSize = 17;
-        lblTxt.alignment = TextAlignmentOptions.Center; lblTxt.color = Color.white;
-        AssignDefaultFont(lblTxt);
-
-        toggle.onValueChanged.AddListener(on =>
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("QualityToggle", false, on =>
         {
             if (on)
             {

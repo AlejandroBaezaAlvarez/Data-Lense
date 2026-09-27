@@ -75,6 +75,11 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
     private LineRenderer ribbonPred;
     private LineRenderer ribbonBandHigh;
     private LineRenderer ribbonBandLow;
+    // Filled area between the band edges. The band used to be only the two edge
+    // lines above -- 0.018 wide at 25% alpha -- so the "shaded" interval the
+    // header promised was two nearly invisible threads.
+    private GameObject bandFillGo;
+    private Mesh bandFillMesh;
 
     private readonly List<GameObject> spawned     = new List<GameObject>();
     private GridFloorDrawer           gridFloorDrawer;
@@ -156,6 +161,7 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         DestroyLine(ref ribbonPred);
         DestroyLine(ref ribbonBandHigh);
         DestroyLine(ref ribbonBandLow);
+        DestroyBandFill();
     }
 
     void Update()
@@ -595,7 +601,12 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
             return;
         }
 
-        double[] rawValues = dataProcessor.NumericData[columnToAnalyze];
+        // Original units, not NumericData: with Normalize on NumericData holds
+        // Z-scores, and the axis, the markers, the forecast, the slope and the RMSE
+        // all came out as -1.72..1.75 instead of anything the reader can check
+        // against the file. A linear fit commutes with an affine rescale, so fitting
+        // the raw values gives the same line, just in the column's own units.
+        double[] rawValues = dataProcessor.GetDisplayValues(columnToAnalyze);
         if (rawValues == null || rawValues.Length == 0) { Debug.LogWarning("Columna vacía, abortando render."); return; }
         if (rawValues.Length < 4) return;
 
@@ -607,6 +618,8 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         isChronological = timeOrder != null;
         rawValues = DataProcessor.ApplyOrder(rawValues, timeOrder);
 
+        // Only tells the header that the pipeline standardized the data; every
+        // number on screen is in original units, so FormatSmart gets `false`.
         bool normalized = dataProcessor.normalizeData;
 
         // ── Downsample ───────────────────────────────────────────────────────
@@ -657,14 +670,40 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         for (int i = 0; i < nPred; i++)
             predValues[i] = slope * (nHist + i) + intercept;
 
-        // ── Escala robusta (percentiles P5-P95 del total) ────────────────────
-        double[] allValues = histValues.Concat(predValues).ToArray();
-        double[] sorted    = (double[])allValues.Clone();
-        System.Array.Sort(sorted);
-        double p5  = sorted[Mathf.Clamp(Mathf.FloorToInt(0.05f * (sorted.Length - 1)), 0, sorted.Length - 1)];
-        double p95 = sorted[Mathf.Clamp(Mathf.FloorToInt(0.95f * (sorted.Length - 1)), 0, sorted.Length - 1)];
-        double range = p95 - p5;
-        if (range <= 1e-6) { p5 = sorted[0]; range = sorted[sorted.Length - 1] - p5; if (range <= 1e-6) range = 1; }
+        // 95% prediction interval for a new observation at x:
+        //     rmse * sqrt(1 + 1/n + (x - xbar)^2 / Sxx)
+        // The band used to be `rmse * (1 + i * 0.08)`: a made-up 8% per step that did
+        // not depend on the sample size or on how spread the x values were, so it was
+        // not an interval in any statistical sense -- just a wedge that happened to
+        // open. This one widens because the line is less certain away from the centre
+        // of the data, which is the actual reason a forecast gets vaguer.
+        double xbar = (nHist - 1) * 0.5;
+        double[] bandHalf = new double[nPred];
+        for (int i = 0; i < nPred; i++)
+        {
+            double x  = nHist + i;
+            double se = sxx > 1e-12
+                ? rmse * System.Math.Sqrt(1.0 + 1.0 / nHist + (x - xbar) * (x - xbar) / sxx)
+                : rmse;
+            bandHalf[i] = 1.96 * se;
+        }
+
+        // ── Escala: todo lo que se dibuja cabe en el marco ───────────────────
+        // This used to be the P5..P95 of history and forecast, with everything
+        // outside clamped to the frame. A forecast that kept rising past P95 was
+        // drawn as a flat line along the top edge -- the plot said the series
+        // stopped growing exactly where the model said it kept going. The axis now
+        // spans the history, the forecast and its whole 95% band, so nothing is
+        // clipped and the Low/Mid/High ticks describe the frame actually drawn.
+        double yMin = double.MaxValue, yMax = double.MinValue;
+        foreach (double v in histValues) { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }
+        for (int i = 0; i < nPred; i++)
+        {
+            yMin = System.Math.Min(yMin, predValues[i] - bandHalf[i]);
+            yMax = System.Math.Max(yMax, predValues[i] + bandHalf[i]);
+        }
+        double range = yMax - yMin;
+        if (range <= 1e-6) { range = 1; yMin -= 0.5; }
 
         float spacing = footprint / (nTotal - 1);
 
@@ -682,7 +721,7 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         Vector3[] histBase = new Vector3[nHist];
         for (int i = 0; i < nHist; i++)
         {
-            float norm = Mathf.Clamp01((float)((histValues[i] - p5) / range));
+            float norm = (float)((histValues[i] - yMin) / range);
             histBase[i] = new Vector3(i * spacing - footprint / 2f, 0.05f + norm * heightScale, 0f);
         }
 
@@ -690,32 +729,12 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         Vector3[] predBase     = new Vector3[nPred];
         Vector3[] bandHighBase = new Vector3[nPred];
         Vector3[] bandLowBase  = new Vector3[nPred];
-
-        // 95% prediction interval for a new observation at x:
-        //     rmse * sqrt(1 + 1/n + (x - xbar)^2 / Sxx)
-        // The band used to be `rmse * (1 + i * 0.08)`: a made-up 8% per step that did
-        // not depend on the sample size or on how spread the x values were, so it was
-        // not an interval in any statistical sense -- just a wedge that happened to
-        // open. This one widens because the line is less certain away from the centre
-        // of the data, which is the actual reason a forecast gets vaguer.
-        double xbar = (nHist - 1) * 0.5;
-        bool bandClipped = false;
         for (int i = 0; i < nPred; i++)
         {
-            double x  = nHist + i;
-            double se = sxx > 1e-12
-                ? rmse * System.Math.Sqrt(1.0 + 1.0 / nHist + (x - xbar) * (x - xbar) / sxx)
-                : rmse;
-            float bandY = (float)(1.96 * se / range) * heightScale;
-
-            float norm  = Mathf.Clamp01((float)((predValues[i] - p5) / range));
-            predBase[i] = new Vector3((nHist + i) * spacing - footprint / 2f, 0.05f + norm * heightScale, 0f);
-
-            float hi = predBase[i].y + bandY;
-            float lo = predBase[i].y - bandY;
-            if (hi > 0.05f + heightScale || lo < 0.05f) bandClipped = true;
-            bandHighBase[i] = new Vector3(predBase[i].x, Mathf.Min(hi, 0.05f + heightScale), 0f);
-            bandLowBase[i]  = new Vector3(predBase[i].x, Mathf.Max(lo, 0.05f), 0f);
+            float px = (nHist + i) * spacing - footprint / 2f;
+            predBase[i]     = new Vector3(px, 0.05f + (float)((predValues[i] - yMin) / range) * heightScale, 0f);
+            bandHighBase[i] = new Vector3(px, 0.05f + (float)((predValues[i] + bandHalf[i] - yMin) / range) * heightScale, 0f);
+            bandLowBase[i]  = new Vector3(px, 0.05f + (float)((predValues[i] - bandHalf[i] - yMin) / range) * heightScale, 0f);
         }
 
         // ── Smooth interpolation ──────────────────────────────────────────────
@@ -758,6 +777,8 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         ribbonBandLow.material.color = colorPredBand;
         ribbonBandLow.positionCount  = 0;
 
+        CreateBandFill(shader);
+
         // ── Marcadores max/min ────────────────────────────────────────────────
         int idxMax = 0, idxMin = 0;
         for (int i = 1; i < nHist; i++)
@@ -771,13 +792,13 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         if (idxMin == nHist - 1) fineIdxMin = fullHistPoints.Count - 1;
 
         maxMarkerGo = CreateMarker(histBase[idxMax], colorMarkerMax,
-            "Max: " + VisualizerUX.FormatSmart(histValues[idxMax], normalized));
+            "Max: " + VisualizerUX.FormatSmart(histValues[idxMax], false));
         maxLabelRt = activeLabels.Count > 0 ? activeLabels[activeLabels.Count - 1].label : null;
 
         if (idxMin != idxMax)
         {
             minMarkerGo = CreateMarker(histBase[idxMin], colorMarkerMin,
-                "Min: " + VisualizerUX.FormatSmart(histValues[idxMin], normalized));
+                "Min: " + VisualizerUX.FormatSmart(histValues[idxMin], false));
             minLabelRt = activeLabels.Count > 0 ? activeLabels[activeLabels.Count - 1].label : null;
         }
         SetMarkerVisible(maxMarkerGo, maxLabelRt, false);
@@ -798,29 +819,67 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         // reader can check against the axis.
 
         string stepWord = isChronological ? "Point" : "Row";
-        CreateTick(new Vector3(-footprint / 2f, 0.02f, 0.14f), stepWord + " 1");
-        CreateTick(new Vector3(histBase[nHist - 1].x, 0.02f, 0.14f), $"{stepWord} {rawValues.Length} (last)");
+        // On a date axis the history ticks name dates: the first row, the row under
+        // the centre of the history and the last one. histBase[i] is bucket i, so
+        // the centre tick reads the middle row of the bucket it sits on.
+        int midB = nHist / 2;
+        double rowsPerPoint = rawValues.Length / (double)nHist;
+        int midRow = Mathf.Min(rawValues.Length - 1, (int)((midB + 0.5) * rowsPerPoint));
+        string[] dateTicks = isChronological
+            ? dataProcessor.GetChronologicalLabels(timeOrder, 0, midRow, rawValues.Length - 1)
+            : null;
+        if (dateTicks != null)
+        {
+            CreateTick(new Vector3(-footprint / 2f, 0.02f, 0.14f), dateTicks[0]);
+            CreateTick(new Vector3(histBase[midB].x, 0.02f, 0.14f), dateTicks[1]);
+            CreateTick(new Vector3(histBase[nHist - 1].x, 0.02f, 0.14f), dateTicks[2] + " (last)");
+        }
+        else
+        {
+            CreateTick(new Vector3(-footprint / 2f, 0.02f, 0.14f), stepWord + " 1");
+            CreateTick(new Vector3(histBase[nHist - 1].x, 0.02f, 0.14f), $"{stepWord} {rawValues.Length} (last)");
+        }
         CreateTick(new Vector3(footprint / 2f, 0.02f, 0.14f),
             $"Pred +{Mathf.RoundToInt(predictionRatio * 100f)}%");
 
         CreateTick(new Vector3(-footprint / 2f - 0.13f, 0.05f, 0f),
-            "Low " + VisualizerUX.FormatSmart(p5, normalized));
+            "Low " + VisualizerUX.FormatSmart(yMin, false));
         // Same fix as TrendVisualizer: this tick marks a height on the axis, so it
         // prints the value at that height. It used to say "Mean <histMean>" while
-        // sitting at the midpoint of the p5..p95 span, two different numbers.
+        // sitting at the midpoint of the axis span, two different numbers.
         CreateTick(new Vector3(-footprint / 2f - 0.13f, 0.05f + heightScale * 0.5f, 0f),
-            "Mid " + VisualizerUX.FormatSmart(p5 + 0.5 * range, normalized));
+            "Mid " + VisualizerUX.FormatSmart(yMin + 0.5 * range, false));
         CreateTick(new Vector3(-footprint / 2f - 0.13f, 0.05f + heightScale, 0f),
-            "High " + VisualizerUX.FormatSmart(p95, normalized));
+            "High " + VisualizerUX.FormatSmart(yMin + range, false));
+
+        // The fit's x is the plotted point index, and once the file is resampled a
+        // point is a bucket of rows, so "per point" is a unit nobody can relate to.
+        // With a real date axis, convert it through the average time one point
+        // covers. Approximate ("≈") because rows need not be evenly spaced in time.
+        string slopeText = $"slope {VisualizerUX.FormatSmart(slope, false)}/{stepWord.ToLowerInvariant()}";
+        if (isChronological && nHist > 1
+            && dataProcessor.TryGetChronologicalSpanDays(out double spanDays))
+        {
+            // Consecutive rows are spanDays / (N - 1) apart on average, and one
+            // plotted point is N / nHist rows (exactly 1 when not resampled).
+            double daysPerPoint = spanDays / (rawValues.Length - 1) * ((double)rawValues.Length / nHist);
+            if (daysPerPoint > 1e-9)
+            {
+                bool useMonths = spanDays >= 90;
+                double perUnit = slope / daysPerPoint * (useMonths ? 30.4375 : 1.0);
+                slopeText += $" (≈{VisualizerUX.FormatSmart(perUnit, false)}/{(useMonths ? "month" : "day")})";
+            }
+        }
 
         CreateTick(new Vector3(0f, 0.05f + heightScale + 0.34f, 0f),
             $"{columnToAnalyze} | N={rawValues.Length} | trend: {trend}"
-            + VisualizerUX.OrderNote(isChronological, dataProcessor != null ? dataProcessor.updateColumn : null)
+            + VisualizerUX.OrderNote(isChronological, dataProcessor != null ? dataProcessor.GetChronologicalColumn() : null)
             + VisualizerUX.LowCardinalityNote(VisualizerUX.CountDistinct(rawValues, 3),
-                                              nHist > 0 ? rawValues.Length / nHist : 1));
+                                              nHist > 0 ? rawValues.Length / nHist : 1)
+            + (normalized ? " | normalized data" : ""));
         CreateTick(new Vector3(0f, 0.05f + heightScale + 0.20f, 0f),
-            $"Forecast: {VisualizerUX.FormatSmart(predMean, normalized)} avg · slope {VisualizerUX.FormatSmart(slope, normalized)}/{stepWord.ToLowerInvariant()} · R²={r2:0.00} · RMSE={VisualizerUX.FormatSmart(rmse, normalized)}"
-            + $" · shaded = 95% prediction interval" + (bandClipped ? " (clipped at the frame)" : ""));
+            $"Forecast: {VisualizerUX.FormatSmart(predMean, false)} avg · {slopeText} · R²={r2:0.00} · RMSE={VisualizerUX.FormatSmart(rmse, false)}"
+            + " · shaded = 95% prediction interval");
 
         // zone labels, each centered over its own area so they never overlap
         CreateTickColored(new Vector3(histBase[nHist / 2].x, 0.02f, -0.06f), "History", colorHistHigh);
@@ -878,6 +937,7 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
             if (ribbonPred     != null) SetLinePoints(ribbonPred,     fullPredPoints,     showPred);
             if (ribbonBandHigh != null) SetLinePoints(ribbonBandHigh, fullBandHighPoints, showPred);
             if (ribbonBandLow  != null) SetLinePoints(ribbonBandLow,  fullBandLowPoints,  showPred);
+            UpdateBandFill(showPred);
 
             if (tPred >= 1f) isAnimPred = false;
         }
@@ -888,6 +948,93 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         count = Mathf.Clamp(count, 1, pts.Count);
         if (lr.positionCount != count) lr.positionCount = count;
         for (int k = 0; k < count; k++) lr.SetPosition(k, pts[k]);
+    }
+
+    // ── Band fill ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Builds the (initially empty) strip that shades the 95% interval. Sprites/Default
+    /// is unlit, double-sided and alpha-blended, so the strip reads from both sides of
+    /// the orbit. That shader does not write depth, so draw order decides overlap: the
+    /// render queue sits just below the ribbons' Transparent queue, the fill is painted
+    /// first and the forecast and edge lines stay on top. The strip lives at z = 0 and
+    /// y >= 0.05, above the floor grid at y = 0, so the floor cannot cover it.
+    /// </summary>
+    private void CreateBandFill(Shader shader)
+    {
+        DestroyBandFill();
+        bandFillGo = new GameObject("BandFill");
+        bandFillGo.transform.SetParent(transform, false);
+        bandFillMesh = new Mesh { name = "PredictionBand" };
+        bandFillMesh.MarkDynamic();
+        bandFillGo.AddComponent<MeshFilter>().sharedMesh = bandFillMesh;
+        var mr = bandFillGo.AddComponent<MeshRenderer>();
+        mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        mr.receiveShadows = false;
+
+        Material mat = VisualizerUX.CreateMaterial(shader);
+        if (mat != null)
+        {
+            // Sprites/Default takes the tint from the vertex colours, so the material
+            // stays white or the two alphas multiply each other down to nothing. The
+            // Unlit/Color fallback ignores vertex colours and needs it on the material.
+            mat.color = shader != null && shader.name == "Sprites/Default" ? Color.white : BandFillColor();
+            if (mat.HasProperty("_Cull")) mat.SetInt("_Cull", (int)UnityEngine.Rendering.CullMode.Off);
+            mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent - 10;
+            mr.sharedMaterial = mat;
+        }
+        // In spawned so the quality toggle hides and shows it with everything else.
+        spawned.Add(bandFillGo);
+    }
+
+    /// <summary>Fills the band between its low and high edges up to point <paramref name="count"/>.</summary>
+    private void UpdateBandFill(int count)
+    {
+        if (bandFillMesh == null || fullBandHighPoints == null || fullBandLowPoints == null) return;
+        count = Mathf.Min(count, Mathf.Min(fullBandHighPoints.Count, fullBandLowPoints.Count));
+        if (count < 2) { bandFillMesh.Clear(); return; }
+
+        Color fill = BandFillColor();
+        var verts  = new Vector3[count * 2];
+        var colors = new Color[count * 2];
+        var tris   = new int[(count - 1) * 6];
+        for (int k = 0; k < count; k++)
+        {
+            verts[2 * k]     = fullBandLowPoints[k];
+            verts[2 * k + 1] = fullBandHighPoints[k];
+            colors[2 * k] = colors[2 * k + 1] = fill;
+        }
+        for (int k = 0; k < count - 1; k++)
+        {
+            int v = 2 * k, t = 6 * k;
+            tris[t]     = v;     tris[t + 1] = v + 1; tris[t + 2] = v + 2;
+            tris[t + 3] = v + 1; tris[t + 4] = v + 3; tris[t + 5] = v + 2;
+        }
+
+        bandFillMesh.Clear();
+        bandFillMesh.vertices  = verts;
+        bandFillMesh.colors    = colors;
+        bandFillMesh.triangles = tris;
+        bandFillMesh.RecalculateBounds();
+    }
+
+    // colorPredBand defaults to 25% alpha, a little faint over a camera feed.
+    private Color BandFillColor()
+    {
+        Color fill = colorPredBand;
+        fill.a = Mathf.Max(fill.a, 0.30f);
+        return fill;
+    }
+
+    private void DestroyBandFill()
+    {
+        if (bandFillGo != null)
+        {
+            spawned.Remove(bandFillGo);
+            VisualizerUX.DestroyWithMaterials(bandFillGo);
+            bandFillGo = null;
+        }
+        if (bandFillMesh != null) { Destroy(bandFillMesh); bandFillMesh = null; }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1049,6 +1196,7 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
         DestroyLine(ref ribbonPred);
         DestroyLine(ref ribbonBandHigh);
         DestroyLine(ref ribbonBandLow);
+        DestroyBandFill();
 
         foreach (var (_, label) in activeLabels) if (label != null) Destroy(label.gameObject);
         activeLabels.Clear();
@@ -1059,65 +1207,7 @@ public class PredictiveVisualizer : MonoBehaviour, IDataVisualizer
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("QualityToggle");
-        var canvas = qualityToggleCanvas.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 60;
-        var scaler = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920, 1080);
-        scaler.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-        var rowGO = new GameObject("QualityRow");
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.AddComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0f, 0f);
-        rowRT.anchorMax = new Vector2(0f, 0f);
-        rowRT.pivot = new Vector2(0f, 0f);
-        rowRT.anchoredPosition = new Vector2(20f, 20f);
-        rowRT.sizeDelta = new Vector2(360f, 42f);
-        var rowImg = rowGO.AddComponent<Image>();
-        rowImg.color = new Color(0.12f, 0.12f, 0.17f, 0.92f);
-        rowImg.raycastTarget = true;
-        var tgGO = new GameObject("Toggle");
-        tgGO.transform.SetParent(rowGO.transform, false);
-        var tgRT = tgGO.AddComponent<RectTransform>();
-        tgRT.anchorMin = new Vector2(0f, 0.5f);
-        tgRT.anchorMax = new Vector2(0f, 0.5f);
-        tgRT.pivot = new Vector2(0f, 0.5f);
-        tgRT.anchoredPosition = new Vector2(14f, 0f);
-        tgRT.sizeDelta = new Vector2(32f, 32f);
-        var bg = tgGO.AddComponent<Image>();
-        bg.color = new Color(0.9f, 0.9f, 0.9f, 1f);
-        var chkGO = new GameObject("Checkmark");
-        chkGO.transform.SetParent(tgGO.transform, false);
-        var chkRT = chkGO.AddComponent<RectTransform>();
-        chkRT.anchorMin = Vector2.zero;
-        chkRT.anchorMax = Vector2.one;
-        chkRT.sizeDelta = Vector2.zero;
-        chkRT.anchoredPosition = Vector2.zero;
-        var chk = chkGO.AddComponent<Image>();
-        chk.color = Color.green;
-        var toggle = tgGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg;
-        toggle.graphic = chk;
-        toggle.isOn = false;
-        var lblGO = new GameObject("Label");
-        lblGO.transform.SetParent(rowGO.transform, false);
-        var lblRT = lblGO.AddComponent<RectTransform>();
-        lblRT.anchorMin = new Vector2(0f, 0f);
-        lblRT.anchorMax = new Vector2(1f, 1f);
-        lblRT.pivot = new Vector2(0f, 0.5f);
-        lblRT.anchoredPosition = new Vector2(52f, 0f);
-        lblRT.sizeDelta = new Vector2(-58f, 0f);
-        var lbl = lblGO.AddComponent<TextMeshProUGUI>();
-        lbl.text = "Dataset quality";
-        lbl.fontSize = 20;
-        lbl.alignment = TextAlignmentOptions.Left;
-        lbl.color = Color.white;
-        lbl.raycastTarget = false;
-        if (TMP_Settings.defaultFontAsset != null) lbl.font = TMP_Settings.defaultFontAsset;
-        toggle.onValueChanged.AddListener(OnQualityToggle);
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("QualityToggle", false, OnQualityToggle);
     }
 
     private void DestroyQualityToggle()

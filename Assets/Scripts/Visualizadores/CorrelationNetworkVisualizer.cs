@@ -11,8 +11,8 @@ using DataLense.Tracking;
 /// CorrelationNetworkVisualizer — grafo de red de correlaciones en AR.
 /// Cada columna numérica es una esfera flotante en el espacio 3D.
 /// Las correlaciones significativas aparecen como cilindros que las conectan:
-///   - Azul = correlación positiva
-///   - Rojo  = correlación negativa
+///   - Naranja (bermellón) = correlación positiva
+///   - Azul                = correlación negativa
 ///   - Grosor y opacidad = fuerza de la correlación
 /// Un algoritmo de física force-directed atrae columnas correlacionadas
 /// y repele las independientes, formando clusters naturales en el espacio.
@@ -42,6 +42,10 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
     public float nodeRadius = 0.11f;
     [Tooltip("Radio del espacio donde se distribuyen los nodos inicialmente.")]
     public float layoutRadius = 0.55f;
+    [Tooltip("Grosor del tubo para una correlación justo en el umbral.")]
+    public float edgeMinWidth = 0.004f;
+    [Tooltip("Grosor del tubo para |r| = 1.")]
+    public float edgeMaxWidth = 0.035f;
     [Tooltip("Número de pasos de física para asentar el grafo antes de mostrarlo.")]
     public int physicsWarmupSteps = 120;
 
@@ -99,6 +103,10 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
     private readonly VisualizerUX.LabelDeclutterer declutter = new VisualizerUX.LabelDeclutterer();
     private readonly List<(Transform anchor, RectTransform label)> activeLabels
         = new List<(Transform, RectTransform)>();
+    // The legend explaining colour/thickness/height. Placed first by the declutterer so
+    // that, when the camera backs off and node labels bunch up, they give way to it
+    // instead of pushing it past MaxShift and hiding it.
+    private RectTransform legendLabel;
 
     // prompt
     private GameObject     promptCanvas;
@@ -754,10 +762,15 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         if (gridFloorDrawer != null) gridFloorDrawer.Redraw(layoutRadius * 3f, layoutRadius * 3f);
 
         // etiqueta global
-        // Say what each channel is: height is the only one a viewer would otherwise
-        // have to guess at, and it used to mean nothing.
-        CreateLabel(transform, $"Correlation network | {n} nodes | {edges.Count} edges | |r|>{correlationThreshold:0.0}"
-            + " | node height = mean |r| with every other column | tube thickness = |r| | colour = sign");
+        // Plain-language legend, one channel per line. The colour words are tinted with
+        // the actual tube colours so the key reads without knowing what "sign" means.
+        string pos = ColorUtility.ToHtmlStringRGB(colorPositive);
+        string neg = ColorUtility.ToHtmlStringRGB(colorNegative);
+        legendLabel = CreateLabel(transform, $"Correlation network | {n} nodes | {edges.Count} links | |r|>{correlationThreshold:0.0}"
+            + $"\n<color=#{pos}>Orange tube</color>: when one goes up, the other goes up too"
+            + $"\n<color=#{neg}>Blue tube</color>: when one goes up, the other goes down"
+            + "\nThicker tube = the two spheres are more strongly related"
+            + "\nTaller sphere = more related to the other columns overall");
 
         // ── Arrancar animación ─────────────────────────────────────────────
         animTotalDuration = nodeRiseDuration + n * nodeRiseDelay + edgeFadeDuration + edges.Count * 0.04f;
@@ -778,11 +791,19 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         Vector3 b2 = b - dir * trim;
         Vector3 mid = (a2 + b2) * 0.5f;
         float   len = Mathf.Max(Vector3.Distance(a2, b2), 0.02f);
-        float   w   = 0.0025f + absR * 0.008f;
+        float   w   = Mathf.Lerp(edgeMinWidth, edgeMaxWidth, EdgeStrength01(absR));
 
         cyl.transform.localPosition = mid;
         cyl.transform.localScale    = new Vector3(w, len * 0.5f, w);
         cyl.transform.up            = transform.TransformDirection(dir);
+    }
+
+    // |r| rescaled to 0..1 over the range that is actually drawn (threshold..1).
+    // Mapping raw |r| wasted most of the width range on values below the threshold,
+    // so every visible tube came out nearly the same thickness.
+    private float EdgeStrength01(float absR)
+    {
+        return Mathf.Clamp01((absR - correlationThreshold) / Mathf.Max(1f - correlationThreshold, 0.0001f));
     }
 
     private static float EaseOutBack(float t)
@@ -819,7 +840,7 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
             Vector3 aP = nodes[ed.i].position;
             Vector3 bP = nodes[ed.j].position;
             float absR = Mathf.Abs(ed.r);
-            float targetA = 0.4f + absR * 0.6f;
+            float targetA = 0.35f + EdgeStrength01(absR) * 0.65f;
 
             // 1. crecimiento A->B con overshoot elastico
             float growT = Mathf.Clamp01(local / 0.65f);
@@ -877,7 +898,7 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
 
     // ── Labels ────────────────────────────────────────────────────────────────
 
-    private void CreateLabel(Transform anchor, string text)
+    private RectTransform CreateLabel(Transform anchor, string text)
     {
         EnsureLabelCanvas();
         var rt = new GameObject("NetLabel", typeof(RectTransform)).GetComponent<RectTransform>();
@@ -899,6 +920,7 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
 
         VisualizerUX.FitLabelBox(txt, rt, 100f);
         activeLabels.Add((anchor, rt));
+        return rt;
     }
 
     private void EnsureLabelCanvas()
@@ -930,7 +952,7 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
             {
                 RectTransformUtility.ScreenPointToLocalPointInRectangle(labelCanvasRect, sp, null, out Vector2 lp);
                 label.anchoredPosition = lp;
-                declutter.Add(label, 0);
+                declutter.Add(label, label == legendLabel ? 1 : 0);
             }
             else if (label.gameObject.activeSelf) label.gameObject.SetActive(false);
         }
@@ -956,70 +978,13 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         VisualizerUX.DestroySpawned(spawned);
         foreach (var (_, label) in activeLabels) if (label != null) Destroy(label.gameObject);
         activeLabels.Clear();
+        legendLabel = null;
     }
 
     private void CreateQualityToggle()
     {
         if (qualityToggleCanvas != null) Destroy(qualityToggleCanvas);
-        qualityToggleCanvas = new GameObject("QualityToggle");
-        var canvas = qualityToggleCanvas.AddComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 60;
-        var scaler = qualityToggleCanvas.AddComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920, 1080);
-        scaler.matchWidthOrHeight = 0.5f;
-        qualityToggleCanvas.AddComponent<GraphicRaycaster>();
-        var rowGO = new GameObject("QualityRow");
-        rowGO.transform.SetParent(qualityToggleCanvas.transform, false);
-        var rowRT = rowGO.AddComponent<RectTransform>();
-        rowRT.anchorMin = new Vector2(0f, 0f);
-        rowRT.anchorMax = new Vector2(0f, 0f);
-        rowRT.pivot = new Vector2(0f, 0f);
-        rowRT.anchoredPosition = new Vector2(20f, 20f);
-        rowRT.sizeDelta = new Vector2(360f, 42f);
-        var rowImg = rowGO.AddComponent<Image>();
-        rowImg.color = new Color(0.12f, 0.12f, 0.17f, 0.92f);
-        rowImg.raycastTarget = true;
-        var tgGO = new GameObject("Toggle");
-        tgGO.transform.SetParent(rowGO.transform, false);
-        var tgRT = tgGO.AddComponent<RectTransform>();
-        tgRT.anchorMin = new Vector2(0f, 0.5f);
-        tgRT.anchorMax = new Vector2(0f, 0.5f);
-        tgRT.pivot = new Vector2(0f, 0.5f);
-        tgRT.anchoredPosition = new Vector2(14f, 0f);
-        tgRT.sizeDelta = new Vector2(32f, 32f);
-        var bg = tgGO.AddComponent<Image>();
-        bg.color = new Color(0.9f, 0.9f, 0.9f, 1f);
-        var chkGO = new GameObject("Checkmark");
-        chkGO.transform.SetParent(tgGO.transform, false);
-        var chkRT = chkGO.AddComponent<RectTransform>();
-        chkRT.anchorMin = Vector2.zero;
-        chkRT.anchorMax = Vector2.one;
-        chkRT.sizeDelta = Vector2.zero;
-        chkRT.anchoredPosition = Vector2.zero;
-        var chk = chkGO.AddComponent<Image>();
-        chk.color = Color.green;
-        var toggle = tgGO.AddComponent<Toggle>();
-        toggle.targetGraphic = bg;
-        toggle.graphic = chk;
-        toggle.isOn = false;
-        var lblGO = new GameObject("Label");
-        lblGO.transform.SetParent(rowGO.transform, false);
-        var lblRT = lblGO.AddComponent<RectTransform>();
-        lblRT.anchorMin = new Vector2(0f, 0f);
-        lblRT.anchorMax = new Vector2(1f, 1f);
-        lblRT.pivot = new Vector2(0f, 0.5f);
-        lblRT.anchoredPosition = new Vector2(52f, 0f);
-        lblRT.sizeDelta = new Vector2(-58f, 0f);
-        var lbl = lblGO.AddComponent<TextMeshProUGUI>();
-        lbl.text = "Dataset quality";
-        lbl.fontSize = 20;
-        lbl.alignment = TextAlignmentOptions.Left;
-        lbl.color = Color.white;
-        lbl.raycastTarget = false;
-        if (TMP_Settings.defaultFontAsset != null) lbl.font = TMP_Settings.defaultFontAsset;
-        toggle.onValueChanged.AddListener(OnQualityToggle);
+        qualityToggleCanvas = VisualizerUI.CreateQualityToggle("QualityToggle", false, OnQualityToggle);
     }
 
     private void DestroyQualityToggle()
@@ -1066,33 +1031,36 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         var panelGO = new GameObject("Panel");
         panelGO.transform.SetParent(thresholdPanelCanvas.transform, false);
         var panelRT = panelGO.AddComponent<RectTransform>();
-        panelRT.anchorMin = new Vector2(0.5f, 0f);
-        panelRT.anchorMax = new Vector2(0.5f, 0f);
-        panelRT.pivot = new Vector2(0.5f, 0f);
-        panelRT.anchoredPosition = new Vector2(0f, 20f);
-        panelRT.sizeDelta = new Vector2(620f, 184f);
+        // Compact, bottom-left, stacked right above the "Dataset quality" row (which
+        // sits at (20,20), 360x42) and matching its width, so it no longer eats the
+        // middle of the screen where the network is.
+        panelRT.anchorMin = new Vector2(0f, 0f);
+        panelRT.anchorMax = new Vector2(0f, 0f);
+        panelRT.pivot = new Vector2(0f, 0f);
+        panelRT.anchoredPosition = new Vector2(20f, 20f + 42f + 8f);
+        panelRT.sizeDelta = new Vector2(360f, 110f);
         var panelImg = panelGO.AddComponent<Image>();
         panelImg.color = new Color(0.10f, 0.10f, 0.16f, 0.92f);
 
         thresholdValueText = CreatePanelText(panelGO.transform, "|r| > " + correlationThreshold.ToString("0.00"),
-            new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -10f), new Vector2(0f, -46f),
-            24, FontStyles.Bold, Color.white);
+            new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -30f), new Vector2(0f, -6f),
+            18, FontStyles.Bold, Color.white);
 
         string[] captions = { "−", "0.15", "0.30", "0.50", "0.70", "+" };
         float[] values = { float.NaN, 0.15f, 0.30f, 0.50f, 0.70f, float.NaN };
-        float btnW = 88f, gap = 8f;
+        float btnW = 52f, gap = 4f;
         float totalW = captions.Length * btnW + (captions.Length - 1) * gap;
         float startX = -totalW * 0.5f + btnW * 0.5f;
         thresholdPresetButtons.Clear();
         for (int i = 0; i < captions.Length; i++)
         {
-            var btn = CreateButton(panelGO.transform, "ThrBtn" + i, captions[i], 20);
+            var btn = CreateButton(panelGO.transform, "ThrBtn" + i, captions[i], 16);
             var rt = btn.GetComponent<RectTransform>();
             rt.anchorMin = new Vector2(0.5f, 0.5f);
             rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.sizeDelta = new Vector2(btnW, 52f);
-            rt.anchoredPosition = new Vector2(startX + i * (btnW + gap), 6f);
+            rt.sizeDelta = new Vector2(btnW, 36f);
+            rt.anchoredPosition = new Vector2(startX + i * (btnW + gap), 2f);
             var img = btn.GetComponent<Image>();
             int idx = i;
             if (idx == 0) btn.onClick.AddListener(() => AdjustThreshold(-0.05f));
@@ -1109,8 +1077,8 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         }
 
         edgeCountText = CreatePanelText(panelGO.transform, edges.Count + " connections visible",
-            new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 8f), new Vector2(0f, 36f),
-            15, FontStyles.Normal, new Color(0.75f, 0.75f, 0.80f, 1f));
+            new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 4f), new Vector2(0f, 22f),
+            13, FontStyles.Normal, new Color(0.75f, 0.75f, 0.80f, 1f));
     }
 
     private void DestroyThresholdPanel()

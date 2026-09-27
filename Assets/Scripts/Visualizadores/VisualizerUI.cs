@@ -1,5 +1,6 @@
 using TMPro;
 using UnityEngine;
+using UnityEngine.Events;
 using UnityEngine.UI;
 
 /// <summary>
@@ -89,5 +90,43 @@ public static class VisualizerUI
     public static void AssignDefaultFont(TMP_Text txt)
     {
         if (TMP_Settings.defaultFontAsset != null) txt.font = TMP_Settings.defaultFontAsset;
+    }
+
+    /// <summary>
+    /// The "Data quality view" switch: a pill centred at the bottom of the screen
+    /// whose whole surface is the toggle. It started in the decision tree and every
+    /// visualizer now uses it, instead of each one drawing its own checkbox row.
+    /// Returns the overlay canvas; destroying it removes the switch.
+    /// </summary>
+    public static GameObject CreateQualityToggle(string name, bool isOn, UnityAction<bool> onChanged)
+    {
+        var canvasGo = new GameObject(name);
+        var cvs = canvasGo.AddComponent<Canvas>();
+        cvs.renderMode = RenderMode.ScreenSpaceOverlay; cvs.sortingOrder = 60;
+        var sc = canvasGo.AddComponent<CanvasScaler>();
+        sc.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        sc.referenceResolution = new Vector2(1920, 1080); sc.matchWidthOrHeight = 0.5f;
+        canvasGo.AddComponent<GraphicRaycaster>();
+
+        RectTransform rowRT = CreateRect(canvasGo.transform, "Row");
+        rowRT.anchorMin = new Vector2(0.5f, 0f); rowRT.anchorMax = new Vector2(0.5f, 0f);
+        rowRT.pivot = new Vector2(0.5f, 0f); rowRT.sizeDelta = new Vector2(280f, 48f);
+        rowRT.anchoredPosition = new Vector2(0f, 20f);
+
+        // Off: dark like the rest of the chrome. On: the project's button blue, so
+        // the switch shows its state without a checkbox.
+        Color offColor = new Color(0.10f, 0.10f, 0.16f, 0.92f);
+        Color onColor  = new Color(0.25f, 0.42f, 1f, 1f);
+
+        var bg = rowRT.gameObject.AddComponent<Image>(); bg.color = isOn ? onColor : offColor;
+        var toggle = rowRT.gameObject.AddComponent<Toggle>();
+        toggle.targetGraphic = bg; toggle.isOn = isOn;
+
+        var lbl = CreateText(rowRT, "Lbl", "Data quality view", 17, TextAlignmentOptions.Center, Color.white);
+        lbl.raycastTarget = false;
+
+        toggle.onValueChanged.AddListener(on => bg.color = on ? onColor : offColor);
+        toggle.onValueChanged.AddListener(onChanged);
+        return canvasGo;
     }
 }
