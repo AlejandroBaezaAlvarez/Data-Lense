@@ -93,6 +93,9 @@ public class Main_Menu : MonoBehaviour
     private TextMeshProUGUI imbalanceSectionLabel;
     private TextMeshProUGUI imputationSectionLabel;
     private GameObject preprocessCanvas;
+    // "Processing summary" button of the file menu. Built in code, like the
+    // preprocess panel, and shown only while the file menu is up with data loaded.
+    private GameObject summaryButtonCanvas;
 
     // Preprocess panel layout, in the panel's own local units. The panel used to
     // be one 400-wide column of 22 rows scaled to 0.67, which put its labels at
@@ -124,6 +127,7 @@ public class Main_Menu : MonoBehaviour
         ApplyInitialStates();
         PlaceLoadedFileTextOnTop();
         BuildPreprocessPanel();
+        BuildSummaryButton();
         if (selectFileButton == null) selectFileButton = FindSelectFileButton();
         // The button waits for the intro animation to finish whether or not the
         // preprocess panel was built; it used to be hidden only when it was.
@@ -212,8 +216,11 @@ public class Main_Menu : MonoBehaviour
     void Update()
     {
         TickPendingReprocess();
+        UpdateSummaryButtonVisibility();
 
         if (Keyboard.current == null || !Keyboard.current.escapeKey.wasPressedThisFrame) return;
+        // Esc closes the summary first instead of leaving the menu underneath it.
+        if (ProcessingSummaryPanel.IsOpen) { ProcessingSummaryPanel.Hide(); return; }
         if (isProcessing) return;
 
         if (vuforiaStuff != null && vuforiaStuff.activeInHierarchy)
@@ -298,8 +305,43 @@ public class Main_Menu : MonoBehaviour
         return "File \"" + fileName + "\" loaded successfully";
     }
 
+    // ---------------------- PROCESSING SUMMARY ----------------------
+
+    // Top-left corner: the preprocess panel owns the right edge and the
+    // visualizer buttons the centre, so this is the one free spot on the file menu.
+    private void BuildSummaryButton()
+    {
+        summaryButtonCanvas = new GameObject("ProcessingSummaryButtonCanvas");
+        var cv = summaryButtonCanvas.AddComponent<Canvas>();
+        cv.renderMode = RenderMode.ScreenSpaceOverlay;
+        cv.sortingOrder = 240;
+        var scaler = summaryButtonCanvas.AddComponent<CanvasScaler>();
+        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        scaler.referenceResolution = new Vector2(1920, CanvasRefHeight);
+        scaler.matchWidthOrHeight = 0.5f;
+        summaryButtonCanvas.AddComponent<GraphicRaycaster>();
+
+        Button btn = VisualizerUI.CreateButton(summaryButtonCanvas.transform, "ProcessingSummary", "Processing summary", 20);
+        var rt = btn.GetComponent<RectTransform>();
+        rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0f, 1f);
+        rt.sizeDelta = new Vector2(280f, 56f);
+        rt.anchoredPosition = new Vector2(20f, -20f);
+        btn.onClick.AddListener(() => ProcessingSummaryPanel.Toggle(dataProcessor));
+        summaryButtonCanvas.SetActive(false);
+    }
+
+    private void UpdateSummaryButtonVisibility()
+    {
+        if (summaryButtonCanvas == null) return;
+        bool show = !isProcessing && dataProcessor != null && dataProcessor.HasData
+                    && fileMenu != null && fileMenu.activeInHierarchy
+                    && (vuforiaStuff == null || !vuforiaStuff.activeInHierarchy);
+        if (summaryButtonCanvas.activeSelf != show) summaryButtonCanvas.SetActive(show);
+    }
+
     public void EnterAR()
     {
+        ProcessingSummaryPanel.Hide();
         HideImbalanceAndImputation();
         if (preprocessCanvas != null) preprocessCanvas.SetActive(false);
         // One coroutine at a time. Every Show* button calls this, so repeated or
@@ -581,6 +623,7 @@ public class Main_Menu : MonoBehaviour
 
     private void ReturnToMainMenu()
     {
+        ProcessingSummaryPanel.Hide();
         if (dataProcessor != null)
         {
             dataProcessor.Clear();

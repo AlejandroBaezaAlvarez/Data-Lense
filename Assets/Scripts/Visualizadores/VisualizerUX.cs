@@ -56,6 +56,32 @@ public static class VisualizerUX
     }
 
     /// <summary>
+    /// Parses a comma-separated column list typed in a prompt: trims each name,
+    /// drops empty entries (trailing or doubled commas) and removes repeated names
+    /// (case-insensitive, first spelling kept). <paramref name="removed"/> lists
+    /// each repeated name once, so the caller can tell the user.
+    /// </summary>
+    public static List<string> ParseColumnList(string raw, out List<string> removed)
+    {
+        var result = new List<string>();
+        removed = new List<string>();
+        var seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var reported = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (string part in (raw ?? "").Split(','))
+        {
+            string name = part.Trim();
+            if (name.Length == 0) continue;
+            if (seen.Add(name)) result.Add(name);
+            else if (reported.Add(name)) removed.Add(name);
+        }
+        return result;
+    }
+
+    /// <summary>Short notice for the names ParseColumnList removed.</summary>
+    public static string RepeatedColumnsNotice(List<string> removed) =>
+        (removed.Count == 1 ? "Repeated column removed: " : "Repeated columns removed: ") + string.Join(", ", removed);
+
+    /// <summary>
     /// True when a column has no variation at all, in which case correlation,
     /// regression and outlier fences are all undefined rather than zero.
     /// </summary>

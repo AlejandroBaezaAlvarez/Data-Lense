@@ -530,7 +530,15 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
         string raw = promptInput != null ? promptInput.text : "";
         if (!dataProcessor.HasData) { ShowPromptError("No data loaded."); return; }
 
-        var nombres = (raw ?? "").Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+        // Trailing commas are ignored; a repeated column would link to itself at
+        // 1.0, so it is removed and the user is told.
+        var nombres = VisualizerUX.ParseColumnList(raw, out List<string> repetidas);
+        if (repetidas.Count > 0)
+        {
+            if (promptInput != null) promptInput.text = string.Join(", ", nombres);
+            ShowPromptError(VisualizerUX.RepeatedColumnsNotice(repetidas) + ". Press Build network again.");
+            return;
+        }
         if (nombres.Count < 2) { ShowPromptError("Enter at least 2 columns separated by commas."); return; }
 
         foreach (string n in nombres)
@@ -542,10 +550,6 @@ public class CorrelationNetworkVisualizer : MonoBehaviour, IDataVisualizer
             if (VisualizerUX.IsConstant(dataProcessor.NumericData[n]))
             { ShowPromptError($"Column '{n}' has a single value: correlation is undefined for a constant column."); return; }
         }
-
-        string repetida = VisualizerUX.FirstDuplicate(nombres);
-        if (repetida != null)
-        { ShowPromptError($"Column '{repetida}' is repeated: it would link to itself at 1.0."); return; }
 
         ClosePrompt();
         SetColumnsAndRender(nombres.ToArray());

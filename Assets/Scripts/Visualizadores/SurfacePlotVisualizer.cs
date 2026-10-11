@@ -51,6 +51,8 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
     public Color colorMid    = new Color(0.35f, 0.50f, 0.52f);  // lum 0.47 — steel teal
     public Color colorHigh   = new Color(0.88f, 0.66f, 0.50f);  // lum 0.70 — light terracotta
     [Range(0f, 1f)] public float surfaceOpacity = 0.95f;
+    [Tooltip("Colour of the grid cells no row falls in. Their height is only filled in from the neighbours to keep the mesh continuous, so they are drawn grey and see-through.")]
+    public Color colorNoData = new Color(0.55f, 0.55f, 0.55f, 0.30f);
 
     [Header("Colors — wireframe")]
     public Color colorWire   = new Color(0.78f, 0.75f, 0.68f);  // beige cálido suave
@@ -96,6 +98,7 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
     // labels
     private GameObject    labelCanvas;
     private GameObject    controlsCanvas;
+    private Texture2D     legendTexture;
     private RectTransform labelCanvasRect;
     // Shared screen-space declutter: labels that land on top of each other are moved
     // apart instead of hiding one another. See VisualizerUX.LabelDeclutterer.
@@ -744,6 +747,13 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
                     ? Mathf.Clamp01((cellValue[ix, iz] - cellMin) / cellRange)
                     : 0.5f;
 
+        // Cells some row actually falls in. The rest only carry a height filled in
+        // from their neighbours: they are drawn grey and counted in the header.
+        int cellsWithData = 0;
+        for (int ix = 0; ix < N; ix++)
+            for (int iz = 0; iz < N; iz++)
+                if (countY[ix, iz] > 0) cellsWithData++;
+
         // ── Construir mesh de superficie ───────────────────────────────────
         float spacing = footprint / (N - 1);
         float halfFP  = footprint * 0.5f;
@@ -762,9 +772,10 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
                 float px = ix * spacing - halfFP;
                 float pz = iz * spacing - halfFP;
                 verts[vi]  = new Vector3(px, h, pz);
-                Color hc = HeightColor(targetHeights[ix, iz]);
-                hc.a = surfaceOpacity;
-                colors[vi] = hc;
+                Color hc;
+                if (countY[ix, iz] > 0) { hc = HeightColor(targetHeights[ix, iz]); hc.a = surfaceOpacity; }
+                else hc = colorNoData;
+                colors[vi] = ToVertexColor(hc);
                 uvs[vi]    = new Vector2(ix / (float)(N - 1), iz / (float)(N - 1));
             }
         }
@@ -813,7 +824,9 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         }
         if (surfMat.HasProperty("_Cull"))
             surfMat.SetInt("_Cull", (int)UnityEngine.Rendering.CullMode.Off);
-        if (surfaceOpacity < 0.999f)
+        // Blending is also needed when some cell has no data, even at full opacity:
+        // those vertices carry colorNoData's alpha.
+        if (surfaceOpacity < 0.999f || cellsWithData < N * N)
         {
             if (surfMat.HasProperty("_Mode"))
             {
@@ -880,11 +893,13 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
 
         // ── Etiquetas pico y valle ─────────────────────────────────────────
         int peakIX = 0, peakIZ = 0, valleyIX = 0, valleyIZ = 0;
-        float peakH = 0f, valleyH = 1f;
+        float peakH = -1f, valleyH = 2f;
         for (int ix = 0; ix < N; ix++)
             for (int iz = 0; iz < N; iz++)
             {
-                if (!known[ix, iz]) continue;   // never label a filler cell as the peak or the valley
+                // Only cells with rows of their own: an interpolated cell is drawn
+                // grey, and a grey cell labelled Peak would contradict the surface.
+                if (countY[ix, iz] <= 0) continue;
                 if (targetHeights[ix, iz] > peakH)   { peakH   = targetHeights[ix, iz]; peakIX   = ix; peakIZ   = iz; }
                 if (targetHeights[ix, iz] < valleyH) { valleyH = targetHeights[ix, iz]; valleyIX = ix; valleyIZ = iz; }
             }
@@ -898,7 +913,8 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
             peakIX * spacing - halfFP, peakY + 0.06f, peakIZ * spacing - halfFP);
         spawned.Add(peakAnchor);
         CreateLabel(peakAnchor.transform,
-            $"Peak\n{columnY}: {VisualizerUX.FormatSmart(minY + cellValue[peakIX, peakIZ] * rY, normalized)}");
+            $"Peak: {columnY} {VisualizerUX.FormatSmart(minY + cellValue[peakIX, peakIZ] * rY, normalized)}\n" +
+            $"at {columnX} {CellRange(minX, maxX, peakIX, normalized)}, {columnZ} {CellRange(minZ, maxZ, peakIZ, normalized)}");
 
         var valleyAnchor = new GameObject("ValleyAnchor");
         valleyAnchor.transform.SetParent(transform, false);
@@ -906,7 +922,8 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
             valleyIX * spacing - halfFP, valleyY + 0.06f, valleyIZ * spacing - halfFP);
         spawned.Add(valleyAnchor);
         CreateLabel(valleyAnchor.transform,
-            $"Valley\n{columnY}: {VisualizerUX.FormatSmart(minY + cellValue[valleyIX, valleyIZ] * rY, normalized)}");
+            $"Valley: {columnY} {VisualizerUX.FormatSmart(minY + cellValue[valleyIX, valleyIZ] * rY, normalized)}\n" +
+            $"at {columnX} {CellRange(minX, maxX, valleyIX, normalized)}, {columnZ} {CellRange(minZ, maxZ, valleyIZ, normalized)}");
 
         // etiqueta global
         var headerAnchor = new GameObject("Header");
@@ -914,7 +931,7 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         headerAnchor.transform.localPosition = new Vector3(0f, heightScale + 0.32f, -halfFP - 0.15f);
         spawned.Add(headerAnchor);
         CreateLabel(headerAnchor.transform,
-            $"{columnY} surface | X={columnX} · Z={columnZ} | N={nRows} | grid {N}×{N}");
+            $"{columnY} surface | X={columnX} · Z={columnZ} | N={nRows} | grid {N}×{N} | {cellsWithData} of {N * N} cells with data");
 
         // eje X
         var axisX = new GameObject("AxisX"); axisX.transform.SetParent(transform, false);
@@ -938,6 +955,9 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         isAnimating = true;
         animElapsed = 0f;
         BuildControlsPanel();
+        BuildColorLegend(VisualizerUX.FormatSmart(minY + cellMin * rY, normalized),
+                         VisualizerUX.FormatSmart(minY + cellMax * rY, normalized),
+                         cellsWithData < N * N);
         CreateQualityToggle();
 
         Debug.Log($"[Surface] Render: {N}x{N} grid | {columnX}×{columnZ}→{columnY} | {nRows} rows");
@@ -961,6 +981,17 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         return found ? total / hits : 0.5f;
     }
 
+    // X or Z span of grid vertex i. Rows go to the NEAREST vertex (see the binning
+    // in Render), so vertex i holds the values within half a step of it, clamped
+    // to the column's own range at both ends.
+    private string CellRange(double min, double max, int i, bool normalized)
+    {
+        double step = (max - min) / (N - 1);
+        double lo = System.Math.Max(min, min + (i - 0.5) * step);
+        double hi = System.Math.Min(max, min + (i + 0.5) * step);
+        return VisualizerUX.FormatSmart(lo, normalized) + "–" + VisualizerUX.FormatSmart(hi, normalized);
+    }
+
     // ── Color por altura ──────────────────────────────────────────────────────
 
     private Color HeightColor(float t)
@@ -969,6 +1000,13 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         if (t < 0.5f) return Color.Lerp(colorLow, colorMid, t * 2f);
         return Color.Lerp(colorMid, colorHigh, (t - 0.5f) * 2f);
     }
+
+    // Mesh vertex colours reach the shader untouched, unlike material colours,
+    // which Unity converts for the project's Linear colour space. Passed as they
+    // were, the sRGB ramp was read as linear and came out far lighter: the
+    // terracotta end showed as cream and the whole surface looked one colour.
+    private static Color ToVertexColor(Color c) =>
+        QualitySettings.activeColorSpace == ColorSpace.Linear ? c.linear : c;
 
     // ── Animación de ola ──────────────────────────────────────────────────────
 
@@ -1128,9 +1166,75 @@ public class SurfacePlotVisualizer : MonoBehaviour, IDataVisualizer
         btn.onClick.AddListener(ToggleWireframeSurface);
     }
 
+    // Colour key: the height ramp with its minimum and maximum (the cell-mean range
+    // the colours are stretched over), plus the grey swatch when some cells are
+    // empty. Lives on the controls canvas, so it hides and goes with it.
+    private void BuildColorLegend(string minText, string maxText, bool showNoData)
+    {
+        if (controlsCanvas == null) return;
+
+        var panel = CreateRect(controlsCanvas.transform, "ColorLegend");
+        panel.anchorMin = panel.anchorMax = panel.pivot = Vector2.zero;
+        panel.sizeDelta = new Vector2(360f, showNoData ? 116f : 88f);
+        panel.anchoredPosition = new Vector2(20f, 140f);
+        var bg = panel.gameObject.AddComponent<Image>();
+        bg.color = new Color(0.10f, 0.10f, 0.16f, 0.92f);
+        bg.raycastTarget = false;
+
+        var title = CreateText(panel, "Title", columnY + " (cell mean)", 16, TextAlignmentOptions.Left, Color.white);
+        title.rectTransform.anchorMin = new Vector2(0f, 1f); title.rectTransform.anchorMax = new Vector2(1f, 1f);
+        title.rectTransform.pivot = new Vector2(0.5f, 1f);
+        title.rectTransform.sizeDelta = new Vector2(-24f, 24f);
+        title.rectTransform.anchoredPosition = new Vector2(0f, -6f);
+
+        // A texture's pixels are sRGB, so the ramp is written as-is (no ToVertexColor).
+        const int W = 64;
+        if (legendTexture != null) Destroy(legendTexture);
+        legendTexture = new Texture2D(W, 1, TextureFormat.RGBA32, false)
+            { wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
+        for (int i = 0; i < W; i++) legendTexture.SetPixel(i, 0, HeightColor(i / (float)(W - 1)));
+        legendTexture.Apply();
+
+        var bar = CreateRect(panel, "Ramp");
+        bar.anchorMin = new Vector2(0f, 1f); bar.anchorMax = new Vector2(1f, 1f);
+        bar.pivot = new Vector2(0.5f, 1f);
+        bar.sizeDelta = new Vector2(-24f, 18f);
+        bar.anchoredPosition = new Vector2(0f, -34f);
+        var raw = bar.gameObject.AddComponent<RawImage>();
+        raw.texture = legendTexture; raw.raycastTarget = false;
+
+        var minTxt = CreateText(panel, "Min", minText, 15, TextAlignmentOptions.Left, new Color(0.85f, 0.85f, 0.90f));
+        var maxTxt = CreateText(panel, "Max", maxText, 15, TextAlignmentOptions.Right, new Color(0.85f, 0.85f, 0.90f));
+        foreach (var t in new[] { minTxt, maxTxt })
+        {
+            t.raycastTarget = false;
+            t.rectTransform.anchorMin = new Vector2(0f, 1f); t.rectTransform.anchorMax = new Vector2(1f, 1f);
+            t.rectTransform.pivot = new Vector2(0.5f, 1f);
+            t.rectTransform.sizeDelta = new Vector2(-24f, 22f);
+            t.rectTransform.anchoredPosition = new Vector2(0f, -56f);
+        }
+
+        if (!showNoData) return;
+        var swatch = CreateRect(panel, "NoDataSwatch");
+        swatch.anchorMin = swatch.anchorMax = new Vector2(0f, 1f);
+        swatch.pivot = new Vector2(0f, 1f);
+        swatch.sizeDelta = new Vector2(18f, 18f);
+        swatch.anchoredPosition = new Vector2(12f, -86f);
+        var sw = swatch.gameObject.AddComponent<Image>();
+        sw.color = colorNoData; sw.raycastTarget = false;
+
+        var noTxt = CreateText(panel, "NoData", "no data (filled in from neighbours)", 15, TextAlignmentOptions.Left, new Color(0.85f, 0.85f, 0.90f));
+        noTxt.raycastTarget = false;
+        noTxt.rectTransform.anchorMin = new Vector2(0f, 1f); noTxt.rectTransform.anchorMax = new Vector2(1f, 1f);
+        noTxt.rectTransform.pivot = new Vector2(0.5f, 1f);
+        noTxt.rectTransform.sizeDelta = new Vector2(-48f, 22f);
+        noTxt.rectTransform.anchoredPosition = new Vector2(18f, -84f);
+    }
+
     private void DestroyControlsPanel()
     {
         if (controlsCanvas != null) { Destroy(controlsCanvas); controlsCanvas = null; }
+        if (legendTexture != null) { Destroy(legendTexture); legendTexture = null; }
     }
 
     private void ToggleWireframeSurface()

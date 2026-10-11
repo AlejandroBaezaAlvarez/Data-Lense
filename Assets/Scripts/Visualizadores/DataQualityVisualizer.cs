@@ -45,11 +45,13 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
     // green and amber sat at relative luminance 0.64 and 0.65, so they differed by
     // hue alone, on exactly the axis a deuteranope cannot see. "Good" and "warning"
     // were the same swatch for ~5% of men.
-    // The hues still read as red/amber/green in normal vision, but luminance now
-    // climbs with quality (0.22 -> 0.54 -> 0.75), which survives greyscale,
+    // The hues still read as red/yellow/green in normal vision, but luminance now
+    // climbs with quality (0.22 -> 0.66 -> 0.75), which survives greyscale,
     // deuteranopia and the washed-out pass-through of an AR device.
+    // The warning colour was an amber (0.85, 0.50, 0.05) that the legend called
+    // "yellow"; it is now a golden yellow so the two agree.
     public Color colorGreen  = new Color(0.45f, 0.85f, 0.65f);  // good    — lum 0.75
-    public Color colorYellow = new Color(0.85f, 0.50f, 0.05f);  // warning — lum 0.54
+    public Color colorYellow = new Color(0.85f, 0.66f, 0.05f);  // warning — lum 0.66
     public Color colorRed    = new Color(0.62f, 0.11f, 0.09f);  // bad     — lum 0.22
     // MNAR is a category, not a rung on that ladder, so it is separated on the
     // blue-yellow axis instead: no colour-vision type confuses it with the ramp.
@@ -266,6 +268,7 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
             gridFloorDrawer.enabled = unifiedTrackable == null || unifiedTrackable.IsTracked;
         }
         BuildGlobalPanel();
+        BuildControls();
 
         isAnimating = true;
         Debug.Log($"[Quality] Render: {towerData.Count} columns shown.");
@@ -342,6 +345,19 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
         }
     }
 
+    // The tower prefab's material (Blue.mat, URP Lit) has emission switched on in
+    // pure blue, and emission is ADDED to the base colour: the yellow towers came
+    // out pink, the red ones magenta, and none matched the legend. Emission is
+    // turned off on this visualizer's own copy only; the shared asset is untouched.
+    private static void SetFlatColor(Material mat, Color c)
+    {
+        mat.color = c;
+        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", c);
+        mat.DisableKeyword("_EMISSION");
+        if (mat.HasProperty("_EmissionColor")) mat.SetColor("_EmissionColor", Color.black);
+        mat.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+    }
+
     // ── Spawn 3D towers ───────────────────────────────────────────────────────
 
     private void SpawnTowers()
@@ -370,7 +386,7 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
             if (rend != null)
             {
                 var mat = VisualizerUX.CreateMaterial(rend.sharedMaterial);
-                mat.color = td.barColor;
+                SetFlatColor(mat, td.barColor);
                 rend.material = mat;
             }
 
@@ -389,9 +405,9 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
             {
                 var sMat = VisualizerUX.CreateMaterial(sRend.sharedMaterial);
                 // sphere color by missingness type
-                sMat.color = td.missingType == "MNAR"   ? colorMNAR  :
-                             td.missingType == "MAR"    ? colorYellow :
-                                                          colorGreen;
+                SetFlatColor(sMat, td.missingType == "MNAR"   ? colorMNAR  :
+                                   td.missingType == "MAR"    ? colorYellow :
+                                                                colorGreen);
                 sRend.material = sMat;
             }
 
@@ -585,6 +601,29 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
             10f, FontStyles.Normal, new Color(0.7f, 0.7f, 0.8f, 1f), TextAlignmentOptions.Center);
     }
 
+    // Screen-space button that opens the full processing summary. The Dataset
+    // Quality panel itself is a world-space canvas floating over the marker, where a
+    // button is hard to hit, so this sits at the bottom centre, just above the
+    // "Data quality view" switch. controlsCanvas already follows tracking and Clear.
+    private void BuildControls()
+    {
+        if (controlsCanvas != null) Destroy(controlsCanvas);
+        controlsCanvas = new GameObject("QualityControlsCanvas");
+        var c = controlsCanvas.AddComponent<Canvas>();
+        c.renderMode = RenderMode.ScreenSpaceOverlay; c.sortingOrder = 60;
+        var s = controlsCanvas.AddComponent<CanvasScaler>();
+        s.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        s.referenceResolution = new Vector2(1920, 1080); s.matchWidthOrHeight = 0.5f;
+        controlsCanvas.AddComponent<GraphicRaycaster>();
+
+        var btn = VisualizerUI.CreateButton(controlsCanvas.transform, "ProcessingSummary", "Processing summary", 17);
+        var rt = btn.GetComponent<RectTransform>();
+        rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0.5f, 0f);
+        rt.sizeDelta = new Vector2(280f, 48f);
+        rt.anchoredPosition = new Vector2(0f, 76f);
+        btn.onClick.AddListener(() => ProcessingSummaryPanel.Toggle(dataProcessor));
+    }
+
     private static void AddPanelText(Transform parent, string text,
         Vector2 anchorMin, Vector2 anchorMax,
         float size, FontStyles style, Color color, TextAlignmentOptions align)
@@ -619,6 +658,7 @@ public class DataQualityVisualizer : MonoBehaviour, IDataVisualizer
 
         if (globalPanelCanvas != null) { Destroy(globalPanelCanvas); globalPanelCanvas = null; }
         if (controlsCanvas    != null) { Destroy(controlsCanvas);    controlsCanvas    = null; }
+        ProcessingSummaryPanel.Hide();
         if (gridFloorDrawer   != null) gridFloorDrawer.ClearGrid();
     }
 }

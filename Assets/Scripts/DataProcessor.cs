@@ -184,6 +184,10 @@ public class DataProcessor : MonoBehaviour
         = new Dictionary<string, Dictionary<int, string>>();
     public HashSet<string> LikelyIdColumns { get; private set; } = new HashSet<string>();
 
+    // Categorical columns left unencoded because they look like identifiers
+    // (LikelyIdColumns other than idColumn itself, which is always skipped).
+    public List<string> EncodingSkippedIdColumns { get; private set; } = new List<string>();
+
     // Rebalanced training set, kept OUT of Rows. Rows / NumericData /
     // RawNumericData describe the file (real train + validation rows only), and
     // every descriptive visualizer reads them; the rows ApplyClassImbalance
@@ -370,6 +374,7 @@ public class DataProcessor : MonoBehaviour
         CategoricalData.Clear();
         CategoricalText.Clear();
         LikelyIdColumns.Clear();
+        EncodingSkippedIdColumns.Clear();
         DataQualityReport = null;
         TrainIindexs.Clear();
         ValidationIindexs.Clear();
@@ -1640,10 +1645,22 @@ public class DataProcessor : MonoBehaviour
     private void EncodeCategorical()
     {
         var toEncode = new List<string>();
+        EncodingSkippedIdColumns.Clear();
         foreach (string col in Columns)
         {
             if (IsIdColumn(col) || IsUpdateColumn(col)) continue;
-            if (ColumnTypes.TryGetValue(col, out ColumnType t) && t == ColumnType.Categorical) toEncode.Add(col);
+            if (!ColumnTypes.TryGetValue(col, out ColumnType t) || t != ColumnType.Categorical) continue;
+            // A detected identifier (machine_id, codigo...) carries no signal:
+            // one-hot would spawn a column per machine and label encoding would
+            // invent an order between them. The quality panel and the Isolation
+            // Forest already leave these out. The target is kept regardless,
+            // since the decision tree needs it encoded.
+            if (LikelyIdColumns.Contains(col) && !IsTargetColumn(col))
+            {
+                EncodingSkippedIdColumns.Add(col);
+                continue;
+            }
+            toEncode.Add(col);
         }
 
         const int maxOneHotCategories = 12;
@@ -2339,7 +2356,7 @@ public class DataProcessor : MonoBehaviour
         foreach (KeyValuePair<string, List<int>> kv in OutlierInfo)
             sb.AppendLine("  " + kv.Key + ": " + kv.Value.Count + " outliers (train rows)");
         foreach (string col in OutlierNotApplicable)
-            sb.AppendLine("  " + col + ": no aplicable (binary or IQR = 0)");
+            sb.AppendLine("  " + col + ": not applicable (binary / IQR = 0)");
 
         if (useIsolationForest)
             sb.AppendLine("-- Multivariate anomalies (Isolation Forest): " +
@@ -2358,6 +2375,8 @@ public class DataProcessor : MonoBehaviour
 
         if (normalizeData) sb.AppendLine("\nZ-score normalization: ACTIVE");
         if (encodeCategorical) sb.AppendLine("Categorical encoding: ACTIVE (" + (oneHotEncoding ? "One-Hot" : "Label") + ")");
+        if (encodeCategorical && EncodingSkippedIdColumns.Count > 0)
+            sb.AppendLine("  Not encoded (possible ID columns): " + string.Join(", ", EncodingSkippedIdColumns));
         if (createTrainValidationSplit) sb.AppendLine("Train/Validation: " + TrainIindexs.Count + "/" + ValidationIindexs.Count);
 
         if (imbalanceMethod != ImbalanceHandling.None && !string.IsNullOrEmpty(targetColumn))
@@ -2374,6 +2393,123 @@ public class DataProcessor : MonoBehaviour
             sb.AppendLine("\nPossible ID columns (high cardinality): " + string.Join(", ", LikelyIdColumns));
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// The DATA QUALITY REPORT above, as TextMeshPro rich text for the in-app
+    /// "Processing summary" panel: the same fields, laid out to be read on screen
+    /// instead of in the Unity console, with one aligned row per column (type, %
+    /// missing, missingness type, treatment). Keep the two in step when either
+    /// gains a field.
+    /// </summary>
+    public string BuildProcessingSummary()
+    {
+        if (!HasData) return "No processed data yet. Load a file first.";
+
+        var sb = new System.Text.StringBuilder();
+        const string Dim = "<color=#A8A8B8>";
+
+        sb.AppendLine("<b>File:</b> " + (string.IsNullOrEmpty(LastSourceFile) ? "(no file)" : Path.GetFileName(LastSourceFile)));
+        sb.AppendLine();
+
+        sb.AppendLine("<b>ROWS</b>");
+        sb.AppendLine("  Original " + OriginalRowCount + "  →  final " + Rows.Count);
+        sb.AppendLine("  Removed: " + RemovedExactDuplicates + " exact duplicates · " + RemovedVersionDuplicates +
+                      " older versions · " + RemovedListwiseRows + " by listwise deletion");
+        if (createTrainValidationSplit)
+            sb.AppendLine("  Train / validation: " + TrainIindexs.Count + " / " + ValidationIindexs.Count);
+        sb.AppendLine();
+
+        sb.AppendLine("<b>COLUMNS</b>");
+        sb.AppendLine("  Original " + OriginalColumnCount + "  →  final " + Columns.Count +
+                      "  (" + DroppedColumns.Count + " dropped" +
+                      (DroppedColumns.Count > 0 ? ": " + string.Join(", ", DroppedColumns) : "") + ")");
+        var steps = new List<string>();
+        if (normalizeData) steps.Add("Z-score normalization");
+        if (encodeCategorical) steps.Add((oneHotEncoding ? "One-Hot" : "Label") + " encoding of categoricals");
+        if (steps.Count > 0) sb.AppendLine("  " + string.Join(" · ", steps));
+        if (encodeCategorical && EncodingSkippedIdColumns.Count > 0)
+            sb.AppendLine("  Not encoded (possible ID columns): " + string.Join(", ", EncodingSkippedIdColumns));
+        if (LikelyIdColumns.Count > 0)
+            sb.AppendLine("  Possible ID columns (high cardinality): " + string.Join(", ", LikelyIdColumns));
+        sb.AppendLine();
+
+        sb.AppendLine("<b>IMPUTED CELLS</b>");
+        sb.AppendLine("  Numeric: " + ImputedWithMeanBase + " with mean · " + ImputedWithMedianBase + " with median" +
+                      (RfRefinedColumns > 0 ? "  (Random Forest refined " + RfRefinedColumns + " column(s))" : ""));
+        sb.AppendLine("  Categorical: " + ImputedCategoricalCells + " with mode");
+        // Same clamp as the report: listwise deletion can make the accounted-for
+        // cells exceed the original missing count.
+        int unaccounted = MissingCells - ImputedNumericCells - ImputedCategoricalCells - DroppedCells;
+        sb.AppendLine("  Left unfilled or dropped: " + Math.Max(0, unaccounted));
+        sb.AppendLine();
+
+        // Column table. <pos> puts every field at a fixed offset, so the rows line
+        // up without a monospace font. Missing % is measured on the source file.
+        const string PType = "<pos=34%>", PMiss = "<pos=52%>", PKind = "<pos=64%>", PHow = "<pos=76%>";
+        sb.AppendLine("<b>COLUMNS IN DETAIL</b>  " + Dim + "(missing % measured on the source file)</color>");
+        sb.AppendLine(Dim + "  Column" + PType + "Type" + PMiss + "Missing" + PKind + "Kind" + PHow + "Treatment</color>");
+        foreach (string col in Columns) sb.AppendLine(SummaryColumnRow(col, false, PType, PMiss, PKind, PHow));
+        foreach (string col in DroppedColumns) sb.AppendLine(SummaryColumnRow(col, true, PType, PMiss, PKind, PHow));
+        sb.AppendLine();
+
+        sb.AppendLine("<b>OUTLIERS PER NUMERIC COLUMN</b>  " + Dim + "(train rows)</color>");
+        if (OutlierInfo.Count == 0 && OutlierNotApplicable.Count == 0) sb.AppendLine("  none detected");
+        foreach (KeyValuePair<string, List<int>> kv in OutlierInfo)
+            sb.AppendLine("  " + kv.Key + ": " + kv.Value.Count + " outliers");
+        foreach (string col in OutlierNotApplicable)
+            sb.AppendLine("  " + col + ": not applicable (binary / IQR = 0)");
+        if (useIsolationForest)
+            sb.AppendLine("  Multivariate anomalies (Isolation Forest): " + IsolationForestOutlierRows.Count +
+                          " rows over " + isolationForestFeatureCount + " features");
+
+        if (imbalanceMethod != ImbalanceHandling.None && !string.IsNullOrEmpty(targetColumn))
+        {
+            sb.AppendLine();
+            sb.AppendLine("<b>CLASS REBALANCING</b>  " + Dim + "(" + imbalanceMethod + " on '" + targetColumn + "')</color>");
+            foreach (KeyValuePair<string, float> kv in ClassWeights)
+                sb.AppendLine("  class '" + kv.Key + "': weight " + kv.Value.ToString("0.000"));
+            if (HasBalancedTraining)
+                sb.AppendLine("  Balanced training set (decision tree only): " + BalancedTrainCount +
+                              " rows (" + SyntheticTrainCount + " synthetic)");
+        }
+
+        return sb.ToString();
+    }
+
+    private string SummaryColumnRow(string col, bool dropped, string pType, string pMiss, string pKind, string pHow)
+    {
+        ColumnType t = ColumnTypes.TryGetValue(col, out ColumnType tt) ? tt : ColumnType.Unknown;
+        // A label-encoded column is Numeric by now; say what it was.
+        string type = CategoryLabels.ContainsKey(col) ? "Categorical (encoded)" : t.ToString();
+        if (IsIdColumn(col)) type = "ID";
+        else if (EncodingSkippedIdColumns.Contains(col)) type = "Possible ID";
+        else if (IsUpdateColumn(col)) type += " (date/version)";
+
+        double miss = MissingPercent.TryGetValue(col, out double m) ? m * 100.0 : 0.0;
+        MissingType mt = MissingClassification.TryGetValue(col, out MissingType mm) ? mm : MissingType.None;
+
+        string how;
+        if (dropped) how = "column dropped";
+        else if (ImputationInfo.TryGetValue(col, out ImputeMethod im))
+        {
+            switch (im)
+            {
+                case ImputeMethod.Mean:         how = "imputed with mean"; break;
+                case ImputeMethod.Median:       how = "imputed with median"; break;
+                case ImputeMethod.Mode:         how = "imputed with mode"; break;
+                case ImputeMethod.RandomForest: how = "imputed with Random Forest"; break;
+                case ImputeMethod.Indicator:    how = "missing indicator added"; break;
+                case ImputeMethod.Dropped:      how = "rows with gaps dropped"; break;
+                default:                        how = miss > 0 ? "kept as is" : "—"; break;
+            }
+        }
+        else how = "—";
+
+        string name = col.Length > 26 ? col.Substring(0, 25) + "…" : col;
+        string missColor = miss >= 40 ? "<color=#E0685A>" : miss > 0 ? "<color=#E8C15A>" : "<color=#A8A8B8>";
+        return "  <noparse>" + name + "</noparse>" + pType + type + pMiss + missColor + miss.ToString("0.0") + "%</color>" +
+               pKind + (mt == MissingType.None ? "—" : mt.ToString()) + pHow + how;
     }
 
     // ─────────────────────────────────────────────────────────────────────

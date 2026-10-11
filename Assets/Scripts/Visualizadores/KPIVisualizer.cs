@@ -29,8 +29,16 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
     public float maxSphereRadius = 0.16f;
     [Tooltip("If exactly 2 columns are entered, adds an extra sphere with the ratio between them (sum of 1st / sum of 2nd).")]
     public bool includeRatio = true;
+    // The four stat switches are also the checkboxes of the column prompt, so a
+    // choice made there carries over to the next time the prompt opens.
     [Tooltip("Show the Sum KPI of each column. Turn off when the columns are measures (temperatures, percentages, rates...) whose total means nothing.")]
     public bool showSum = true;
+    [Tooltip("Show the Mean KPI of each column.")]
+    public bool showMean = true;
+    [Tooltip("Show the Max KPI of each column.")]
+    public bool showMax = true;
+    [Tooltip("Show the Min KPI of each column.")]
+    public bool showMin = true;
     [Tooltip("A column whose name contains any of these words is treated as non-additive: its Sum KPI is labelled as not meaningful.")]
     public string[] nonSummableKeywords = { "efficiency", "temperature", "temp", "pressure", "vibration", "humidity",
                                             "rate", "ratio", "percent", "pct", "rpm", "index", "score", "level", "speed", "avg", "mean" };
@@ -306,7 +314,7 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         bgImg.color = new Color(0f, 0f, 0f, 0.6f);
 
         var panel = CreateRect(canvasGo.transform, "Panel");
-        AnchorCenter(panel, new Vector2(640, 320), Vector2.zero);
+        AnchorCenter(panel, new Vector2(640, 380), Vector2.zero);
         var panelImg = panel.gameObject.AddComponent<UnityEngine.UI.Image>();
         panelImg.color = new Color(0.12f, 0.12f, 0.17f, 0.98f);
 
@@ -330,7 +338,7 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         subtitle.sizeDelta = new Vector2(-60, 26);
         subtitle.anchoredPosition = new Vector2(0f, -64f);
         var subtitleTxt = subtitle.gameObject.AddComponent<TextMeshProUGUI>();
-        subtitleTxt.text = "Sum, mean, maximum and minimum per column. With 2 columns their ratio is added.";
+        subtitleTxt.text = "Choose the statistics to show per column. With 2 columns their ratio is added.";
         subtitleTxt.fontSize = 16;
         subtitleTxt.alignment = TextAlignmentOptions.Center;
         subtitleTxt.color = new Color(0.75f, 0.75f, 0.8f, 1f);
@@ -339,7 +347,7 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         var inputGo = new GameObject("InputField", typeof(RectTransform));
         inputGo.transform.SetParent(panel, false);
         var inputRt = inputGo.GetComponent<RectTransform>();
-        AnchorCenter(inputRt, new Vector2(560, 72), new Vector2(0f, 8f));
+        AnchorCenter(inputRt, new Vector2(560, 72), new Vector2(0f, 40f));
         var inputBg = inputGo.AddComponent<UnityEngine.UI.Image>();
         inputBg.color = new Color(1f, 1f, 1f, 0.16f);
 
@@ -373,6 +381,13 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         input.onSelect.AddListener(_ => OnPromptFocus(true));
         input.onDeselect.AddListener(_ => OnPromptFocus(false));
 
+        // One checkbox per statistic, spread evenly under the field. They write
+        // straight to the show* fields that Render reads.
+        CreateStatCheckbox(panel, "Sum",  showSum,  -210f, v => showSum = v);
+        CreateStatCheckbox(panel, "Mean", showMean,  -70f, v => showMean = v);
+        CreateStatCheckbox(panel, "Max",  showMax,    70f, v => showMax = v);
+        CreateStatCheckbox(panel, "Min",  showMin,   210f, v => showMin = v);
+
         var statusRt = CreateRect(panel, "Status");
         statusRt.anchorMin = new Vector2(0f, 0f);
         statusRt.anchorMax = new Vector2(1f, 0f);
@@ -387,11 +402,11 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         AssignDefaultFont(promptStatus);
 
         var analyzeBtn = CreateButton(panel, "Analyze", "Analyze", 20);
-        AnchorCenter(analyzeBtn.GetComponent<RectTransform>(), new Vector2(200, 56), new Vector2(-110f, -110f));
+        AnchorCenter(analyzeBtn.GetComponent<RectTransform>(), new Vector2(200, 56), new Vector2(-110f, -140f));
         analyzeBtn.onClick.AddListener(OnConfirm);
 
         var cancelBtn = CreateButton(panel, "Cancel", "Cancel", 20);
-        AnchorCenter(cancelBtn.GetComponent<RectTransform>(), new Vector2(200, 56), new Vector2(110f, -110f));
+        AnchorCenter(cancelBtn.GetComponent<RectTransform>(), new Vector2(200, 56), new Vector2(110f, -140f));
         cancelBtn.onClick.AddListener(CancelPrompt);
 
         var suggRt = CreateRect(panel, "Suggestions");
@@ -399,11 +414,51 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         suggRt.anchorMax = new Vector2(0.5f, 0.5f);
         suggRt.pivot = new Vector2(0.5f, 1f);
         suggRt.sizeDelta = new Vector2(560, 0);
-        suggRt.anchoredPosition = new Vector2(0f, -30f);
+        suggRt.anchoredPosition = new Vector2(0f, 2f);
         suggRt.gameObject.SetActive(false);
         suggestionsContainer = suggRt;
 
         return canvasGo;
+    }
+
+    // Checkbox row in the same style as the "Only outliers" one in OutlierVisualizer:
+    // a light box with a green check and the label to its right.
+    private static void CreateStatCheckbox(RectTransform panel, string label, bool isOn, float x, UnityEngine.Events.UnityAction<bool> onChanged)
+    {
+        var row = CreateRect(panel, "Stat_" + label);
+        AnchorCenter(row, new Vector2(130, 36), new Vector2(x, -28f));
+
+        var box = CreateRect(row, "Toggle");
+        box.anchorMin = box.anchorMax = new Vector2(0f, 0.5f);
+        box.pivot = new Vector2(0f, 0.5f);
+        box.anchoredPosition = new Vector2(8f, 0f);
+        box.sizeDelta = new Vector2(28f, 28f);
+        var bg = box.gameObject.AddComponent<UnityEngine.UI.Image>();
+        bg.color = new Color(0.9f, 0.9f, 0.9f, 1f);
+
+        var check = CreateRect(box, "Checkmark");
+        check.anchorMin = Vector2.zero;
+        check.anchorMax = Vector2.one;
+        check.sizeDelta = new Vector2(-8f, -8f);
+        check.anchoredPosition = Vector2.zero;
+        var chk = check.gameObject.AddComponent<UnityEngine.UI.Image>();
+        chk.color = Color.green;
+        chk.raycastTarget = false;
+
+        var toggle = box.gameObject.AddComponent<Toggle>();
+        toggle.targetGraphic = bg;
+        toggle.graphic = chk;
+        toggle.isOn = isOn;
+        toggle.onValueChanged.AddListener(onChanged);
+
+        var lbl = CreateText(row, "Label", label, 20, TextAlignmentOptions.Left, Color.white);
+        var lblRt = lbl.rectTransform;
+        lblRt.anchorMin = Vector2.zero;
+        lblRt.anchorMax = Vector2.one;
+        lblRt.pivot = new Vector2(0f, 0.5f);
+        lblRt.offsetMin = new Vector2(46f, 0f);
+        lblRt.offsetMax = Vector2.zero;
+        lbl.raycastTarget = false;
     }
 
     // ── Autocomplete for the last term after the last comma ─────────────
@@ -552,13 +607,18 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
 
         if (!dataProcessor.HasData) { ShowPromptError("No data loaded. Load a file first."); return; }
 
-        List<string> names = (raw ?? "")
-            .Split(',')
-            .Select(s => s.Trim())
-            .Where(s => s.Length > 0)
-            .ToList();
+        // Trailing commas are ignored; a repeated column would only draw its
+        // spheres twice, so it is removed and the user is told.
+        List<string> names = VisualizerUX.ParseColumnList(raw, out List<string> repeated);
+        if (repeated.Count > 0)
+        {
+            if (promptInput != null) promptInput.text = string.Join(", ", names);
+            ShowPromptError(VisualizerUX.RepeatedColumnsNotice(repeated) + ". Press Analyze again.");
+            return;
+        }
 
         if (names.Count < 1) { ShowPromptError("Enter at least 1 column."); return; }
+        if (!showSum && !showMean && !showMax && !showMin) { ShowPromptError("Select at least 1 statistic."); return; }
 
         foreach (string name in names)
         {
@@ -626,9 +686,12 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
                     label = col + " · Sum" + (IsSummable(col) ? "" : " (not additive: sum not meaningful)"),
                     statType = "Total", columnName = col, value = total
                 });
-            kpis.Add(new KpiEntry { label = col + " · Mean", statType = "Mean", columnName = col, value = mean });
-            kpis.Add(new KpiEntry { label = col + " · Max", statType = "Maximum", columnName = col, value = maximum });
-            kpis.Add(new KpiEntry { label = col + " · Min", statType = "Minimum", columnName = col, value = minimum });
+            if (showMean)
+                kpis.Add(new KpiEntry { label = col + " · Mean", statType = "Mean", columnName = col, value = mean });
+            if (showMax)
+                kpis.Add(new KpiEntry { label = col + " · Max", statType = "Maximum", columnName = col, value = maximum });
+            if (showMin)
+                kpis.Add(new KpiEntry { label = col + " · Min", statType = "Minimum", columnName = col, value = minimum });
         }
 
         if (includeRatio && columns.Length == 2)
@@ -659,6 +722,7 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
             .ToDictionary(g => g.Key, g => (min: g.Min(k => k.value), max: g.Max(k => k.value)));
 
         int n = kpis.Count;
+        if (n == 0) { Debug.LogWarning("No KPI statistic selected, nothing to render."); return; }
         // Actual gap between neighboring spheres along the arc. It is the basis for
         // the radius: with many KPIs this gap shrinks and spheres
         // shrink with it, instead of keeping a fixed size that would make them
@@ -682,9 +746,12 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         // the long form is some 270 px wide while the on-screen gap between
         // neighbours drops below 60 px. Past a handful of KPIs the parts that
         // every single label repeats move to the title, and what is left is
-        // stacked in bands so that neighbours never share a line.
+        // stacked in bands so that neighbours never share a line. From 12 spheres
+        // on, three bands left labels only three spheres apart on the same line,
+        // closer than one label is wide, so they overlapped: the band count grows
+        // with n from there (about one band per three spheres, capped at 6).
         bool verboseLabels = n <= 8;
-        int labelRows = n <= 4 ? 1 : (n <= 8 ? 2 : (n <= 12 ? 3 : 4));
+        int labelRows = n <= 4 ? 1 : (n <= 8 ? 2 : (n < 12 ? 3 : Mathf.Clamp(Mathf.CeilToInt(n / 3f), 4, 6)));
 
         for (int i = 0; i < n; i++)
         {
@@ -761,7 +828,13 @@ public class KPIVisualizer : MonoBehaviour, IDataVisualizer
         if (dataProcessor.NumericData.ContainsKey(columns[0])) titleText += " | N=" + dataProcessor.NumericData[columns[0]].Length;
         if (!verboseLabels) titleText += " | sphere area is proportional to the value, within each stat";
         CreateLabel(VisualizerUX.Anchor(transform, spawned, new Vector3(0f, archHeight + 0.45f, 0f), "KpiTitle"), titleText, 12f);
-        CreateLabel(VisualizerUX.Anchor(transform, spawned, new Vector3(-footprint * 0.5f, 0.05f, 0.35f), "KpiLegend"), "Green=sum Blue=mean Light green=max Red=min Orange=ratio", 0f);
+        var legend = new List<string>();
+        if (showSum) legend.Add("Green=sum");
+        if (showMean) legend.Add("Blue=mean");
+        if (showMax) legend.Add("Light green=max");
+        if (showMin) legend.Add("Red=min");
+        if (kpis.Any(k => k.statType == "Ratio")) legend.Add("Orange=ratio");
+        CreateLabel(VisualizerUX.Anchor(transform, spawned, new Vector3(-footprint * 0.5f, 0.05f, 0.35f), "KpiLegend"), string.Join(" ", legend), 0f);
         isAnimating = true;
         animElapsed = 0f;
         animMaxDelay = n > 1 ? 0.45f : 0f;

@@ -185,6 +185,9 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         public float  confidence;
         public int    sampleCount;
         public int    depth;
+        // Weighted vote of the node's samples per class, kept so a split merged
+        // into a leaf (MergeSameClassLeaves) gets its exact confidence.
+        public Dictionary<string, double> classMass;
         public TreeNode left, right;
         public Vector3 position;
         public int     nodeIndex;
@@ -716,17 +719,13 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         }
         else
         {
-            features = featRaw.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
-
             // A repeated column adds nothing to the tree and inflates the feature
             // count, so duplicates are removed and the user is told before training.
-            var repeated = features.GroupBy(f => f).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+            features = VisualizerUX.ParseColumnList(featRaw, out List<string> repeated).ToArray();
             if (repeated.Count > 0)
             {
-                features = features.Distinct().ToArray();
                 if (promptFeaturesInput != null) promptFeaturesInput.text = string.Join(", ", features);
-                ShowError($"Duplicate feature column(s) removed: {string.Join(", ", repeated)}. " +
-                          "Press Build tree again to train.");
+                ShowError(VisualizerUX.RepeatedColumnsNotice(repeated) + ". Press Build tree again to train.");
                 return;
             }
 
@@ -1003,6 +1002,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         string majority = top.label;
         double totalMass = mass.Sum(m => m.w);
         float conf = totalMass > 0 ? (float)(top.w / totalMass) : 0f;
+        var massByClass = mass.ToDictionary(m => m.label, m => m.w);
 
         if (depth >= maxDepth || samples.Count < minSamples ||
             samples.All(s => s.label == majority))
@@ -1010,7 +1010,8 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
             return new TreeNode
             {
                 isLeaf = true, predictedClass = majority,
-                confidence = conf, sampleCount = samples.Count, depth = depth
+                confidence = conf, sampleCount = samples.Count, depth = depth,
+                classMass = massByClass
             };
         }
 
@@ -1020,7 +1021,8 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
             return new TreeNode
             {
                 isLeaf = true, predictedClass = majority,
-                confidence = conf, sampleCount = samples.Count, depth = depth
+                confidence = conf, sampleCount = samples.Count, depth = depth,
+                classMass = massByClass
             };
         }
 
@@ -1033,17 +1035,51 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
             return new TreeNode
             {
                 isLeaf = true, predictedClass = majority,
-                confidence = conf, sampleCount = samples.Count, depth = depth
+                confidence = conf, sampleCount = samples.Count, depth = depth,
+                classMass = massByClass
             };
         }
 
         return new TreeNode
         {
             isLeaf = false, splitFeature = feat, splitFeatureIndex = fi, splitThreshold = thr,
-            sampleCount = samples.Count, depth = depth,
+            sampleCount = samples.Count, depth = depth, classMass = massByClass,
             left  = BuildTree(leftSamples,  depth + 1),
             right = BuildTree(rightSamples, depth + 1)
         };
+    }
+
+    /// <summary>
+    /// Collapses, bottom-up, every split whose two children are leaves predicting
+    /// the same class ("vibration ≤ 4.31" with 1 on both sides): the split changes
+    /// no decision, it only lowered impurity. Children are merged first, so a
+    /// parent left with two equal leaves collapses in turn. Every sample reaches a
+    /// leaf of the same class as before, so predictions -- and with them accuracy,
+    /// balanced accuracy and recall in the header -- are exactly unchanged.
+    /// Returns how many splits were merged.
+    /// </summary>
+    private static int MergeSameClassLeaves(TreeNode node)
+    {
+        if (node == null || node.isLeaf) return 0;
+        int merged = MergeSameClassLeaves(node.left) + MergeSameClassLeaves(node.right);
+
+        if (node.left == null || node.right == null || !node.left.isLeaf || !node.right.isLeaf
+            || node.left.predictedClass != node.right.predictedClass)
+            return merged;
+
+        string cls = node.left.predictedClass;
+        double total = node.classMass != null ? node.classMass.Values.Sum() : 0.0;
+        node.confidence = total > 0 && node.classMass.TryGetValue(cls, out double w)
+            ? (float)(w / total)
+            // No stored mass: the children's confidences weighted by their row counts.
+            : (node.left.confidence * node.left.sampleCount + node.right.confidence * node.right.sampleCount)
+              / Mathf.Max(1, node.left.sampleCount + node.right.sampleCount);
+        node.isLeaf = true;
+        node.predictedClass = cls;
+        node.splitFeature = null;
+        node.splitFeatureIndex = -1;
+        node.left = node.right = null;
+        return merged + 1;
     }
 
     // ── Layout ────────────────────────────────────────────────────────────────
@@ -1209,6 +1245,8 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         leafCursor = 0;
         posMinX = float.MaxValue; posMaxX = float.MinValue;
         TreeNode root = BuildTree(samples, 0);
+        int mergedSplits = MergeSameClassLeaves(root);
+        if (mergedSplits > 0) Debug.Log($"[Tree] Merged {mergedSplits} split(s) whose two leaves predicted the same class.");
 
         // The tree grows downward from the root, so the root has to sit as high as
         // the tree is deep. Measuring the depth it actually reached (instead of the
@@ -1368,7 +1406,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
             ? (compact
                 ? $"{node.predictedClass} · n={node.sampleCount}"
                 : $"{node.predictedClass}\n{Mathf.RoundToInt(node.confidence * 100f)}% · n={node.sampleCount}")
-            : $"{node.splitFeature}\n≤ {node.splitThreshold:0.##}";
+            : SplitLabel(node);
         // Leaves hang their label under the node, in the band laid out by
         // UpdateLeafBand; splits keep theirs above and go through the overlap pass,
         // shallowest first, so the splits near the root — the ones that describe the
@@ -1911,6 +1949,71 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
         });
     }
 
+    // ── Split labels ──────────────────────────────────────────────────────────
+
+    // Categories of each label-encoded feature with the value the tree sees for
+    // them, sorted by that value. Filled on first use per render.
+    private readonly Dictionary<string, List<(double value, string label)>> categoryValueCache
+        = new Dictionary<string, List<(double, string)>>();
+    private const int MaxCategoriesShown = 4;
+
+    /// <summary>
+    /// Text of a split node. A numeric feature reads "rpm ≤ 2100". A label-encoded
+    /// categorical one used to read the same way on its codes -- after
+    /// normalization something like "operator ≤ -0.94", which names no category --
+    /// so it lists the categories that go down each branch instead. Display only:
+    /// the tree is still trained and evaluated on the codes, with the same threshold.
+    /// </summary>
+    private string SplitLabel(TreeNode node)
+    {
+        List<(double value, string label)> cats = CategoryValues(node.splitFeature);
+        if (cats == null)
+            return $"{node.splitFeature}\n≤ {node.splitThreshold:0.##}";
+
+        // Same test Classify applies: value ≤ threshold goes to the left child.
+        var left  = cats.Where(c => c.value <= node.splitThreshold).Select(c => c.label).ToList();
+        var right = cats.Where(c => c.value >  node.splitThreshold).Select(c => c.label).ToList();
+        return $"{node.splitFeature} ∈ {CategorySet(left)}\nelse ∈ {CategorySet(right)}";
+    }
+
+    private static string CategorySet(List<string> names)
+    {
+        if (names.Count <= MaxCategoriesShown) return "{" + string.Join(", ", names) + "}";
+        return "{" + string.Join(", ", names.Take(MaxCategoriesShown - 1)) +
+               $", +{names.Count - (MaxCategoriesShown - 1)} more}}";
+    }
+
+    /// <summary>
+    /// Category name -> value the tree trained on, for a label-encoded column; null
+    /// for any other column. DataProcessor.CategoryLabels maps code -> name, but the
+    /// codes are standardized along with every other numeric column, so the
+    /// threshold is not in code units. CategoricalText keeps the same encoding row
+    /// by row, and pairing it with the values the tree saw (GetDisplayValues, as in
+    /// training) maps each category to its value in whatever units the split used.
+    /// </summary>
+    private List<(double value, string label)> CategoryValues(string feature)
+    {
+        if (string.IsNullOrEmpty(feature) || !dataProcessor.CategoryLabels.ContainsKey(feature)) return null;
+        if (categoryValueCache.TryGetValue(feature, out var cached)) return cached;
+
+        double[] vals = dataProcessor.GetDisplayValues(feature);
+        if (vals == null || !dataProcessor.CategoricalText.TryGetValue(feature, out string[] text)) return null;
+
+        var byLabel = new Dictionary<string, double>();
+        int n = Mathf.Min(vals.Length, text.Length);
+        for (int i = 0; i < n; i++)
+        {
+            string label = text[i];
+            if (string.IsNullOrEmpty(label) || byLabel.ContainsKey(label)) continue;
+            byLabel[label] = vals[i];
+        }
+        if (byLabel.Count == 0) return null;
+
+        var list = byLabel.Select(kv => (kv.Value, kv.Key)).OrderBy(c => c.Item1).ToList();
+        categoryValueCache[feature] = list;
+        return list;
+    }
+
     // ── Clear ─────────────────────────────────────────────────────────────────
 
     public void ResetSelection() { targetColumn = ""; featureColumns = new string[0]; renderPending = false; }
@@ -1918,6 +2021,7 @@ public class DecisionTreeVisualizer : MonoBehaviour, IDataVisualizer
     {
         isAnimating = false; animElapsed = 0f; nodeSizeScale = 1f;
         leafCount = 1; leafBandRows = 1;
+        categoryValueCache.Clear();
         if (spawnRoutine != null) { StopCoroutine(spawnRoutine); spawnRoutine = null; }
         HideLoading();
         nodeVisuals.Clear(); branchRenderers.Clear();

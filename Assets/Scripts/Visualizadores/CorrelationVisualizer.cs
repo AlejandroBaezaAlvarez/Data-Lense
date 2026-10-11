@@ -536,13 +536,16 @@ public class CorrelationVisualizer : MonoBehaviour, IDataVisualizer
             return;
         }
 
-        // Split by commas, trim whitespace and discard empty entries
-        // (e.g. if the user leaves an extra trailing comma).
-        List<string> nombres = (raw ?? "")
-            .Split(',')
-            .Select(s => s.Trim())
-            .Where(s => s.Length > 0)
-            .ToList();
+        // Split by commas, trim whitespace and discard empty entries (e.g. if the
+        // user leaves an extra trailing comma). A repeated column would correlate
+        // with itself at 1.0, so it is removed and the user is told.
+        List<string> nombres = VisualizerUX.ParseColumnList(raw, out List<string> repetidas);
+        if (repetidas.Count > 0)
+        {
+            if (promptInput != null) promptInput.text = string.Join(", ", nombres);
+            ShowPromptError(VisualizerUX.RepeatedColumnsNotice(repetidas) + ". Press Analyze again.");
+            return;
+        }
 
         if (nombres.Count < 2)
         {
@@ -568,13 +571,6 @@ public class CorrelationVisualizer : MonoBehaviour, IDataVisualizer
                 ShowPromptError("Column '" + nombre + "' has a single value: correlation is undefined for a constant column.");
                 return;
             }
-        }
-
-        string repetida = VisualizerUX.FirstDuplicate(nombres);
-        if (repetida != null)
-        {
-            ShowPromptError("Column '" + repetida + "' is repeated: it would correlate with itself at 1.0.");
-            return;
         }
 
         ClosePrompt();

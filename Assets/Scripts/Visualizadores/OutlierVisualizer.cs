@@ -1273,9 +1273,19 @@ public class OutlierVisualizer : MonoBehaviour, IDataVisualizer
                 ? " | heights follow rank order, not value distance"
                 : " | heights " + Mathf.RoundToInt(spread * 100f) + "% pulled towards rank order, so compare positions, not gaps";
         }
+        // On a strongly skewed column the 1.5×IQR fences sit inside the long tail,
+        // so the rule flags values that are simply the normal shape of the
+        // distribution (leak_rate: 48 "outliers"). The rule is kept as is; the
+        // header only warns. Skewness does not depend on the units, so it is the
+        // same on normalized values.
+        double skew = ColumnStats.From(new List<double>(values)).Skewness;
+        string skewNote = double.IsFinite(skew) && System.Math.Abs(skew) > 1.0
+            ? " | skewed column (skew = " + skew.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+              + "): IQR flags the natural tail, interpret with care"
+            : "";
         CreateTitleLabel(
             columnToAnalyze + " | N=" + values.Length + " | " + outliers.Count + " outliers ("
-            + VisualizerUX.Pct(outliers.Count, values.Length) + ") | " + fences + axisNote
+            + VisualizerUX.Pct(outliers.Count, values.Length) + ")" + skewNote + " | " + fences + axisNote
             + " | grid position = row order, not a value"
             + (subsampled ? " | showing every outlier plus a sample of " + n + " points" : "")
             + (ifTotal > 0
