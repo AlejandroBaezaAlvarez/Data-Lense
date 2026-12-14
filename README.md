@@ -1,4 +1,3 @@
-[Uploading README.md…]()
 # DataLens AR
 
 DataLens AR es una aplicación de realidad aumentada que prepara un fichero de datos en bruto (CSV o JSON) y muestra el análisis como objetos 3D sobre un marcador impreso. La limpieza, la imputación, el rebalanceo y la normalización se hacen dentro de la propia aplicación, sin programar.
