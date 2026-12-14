@@ -520,7 +520,7 @@ El segundo desplegable de imputación **depende del primero**, y eso refleja la 
 
 ### 3.17 Cómo se validó la parte matemática
 
-Toda la matemática del preprocesado se desarrolló con dos agentes de IA integrados en el proyecto —**Claude Code** y **OpenCode**— dirigidos por nosotros y **contrastados entre sí**: cada decisión estadística se planteaba a uno, se implementaba, y después se le pedía al otro que revisara la implementación, señalara errores y propusiera mejoras. La coincidencia de ambos no se tomaba como prueba, pero la discrepancia sí se tomaba como señal de que había que volver a los apuntes o a la fuente.
+Toda la matemática del preprocesado se desarrolló con **Claude Code**, dirigido por nosotros, siguiendo el proceso que describe el apartado 3.11 del TFM: primero se investigaba la matemática de cada paso, después se comprobaba con Claude si era viable implementarla y se preparaba un prompt específico para ese paso, y por último se **contrastaba el resultado** con el esperado (apuntes de la asignatura, Orange y scikit-learn). La coincidencia con la referencia no se tomaba como prueba definitiva, pero cualquier discrepancia se tomaba como señal de que había que volver a los apuntes o a la fuente.
 
 El material de partida de esos *prompts* no era genérico: antes de pedir cada implementación investigamos **cómo resuelve ese mismo punto una herramienta establecida**, principalmente Orange Data Mining (el widget *Preprocess* para imputación y normalización, *Data Sampler* para la división, *Feature Statistics* para los descriptivos) y, como referencia complementaria, scikit-learn. Ese comportamiento documentado se usaba como especificación en el *prompt*: el objetivo declarado era **que Data Lense hiciera lo mismo que Orange, pero automático e intuitivo para el usuario**, sin obligarle a montar el flujo de widgets ni a saber en qué orden aplicarlos.
 
@@ -879,7 +879,7 @@ Si la superficie es genuinamente plana, se dibuja plana y en el centro de la ram
 
 ### 4.17 Validación cruzada de la parte estadística de los visualizadores
 
-El mismo método del apartado 3.17 se aplicó a los trece visualizadores: la estadística de cada uno se implementó con **Claude Code** y **OpenCode**, contrastando la implementación de uno con la revisión del otro, y tomando como especificación cómo resuelve ese mismo gráfico una herramienta establecida (Orange, Power BI, y matplotlib/seaborn para los convenios de histograma y de banda de regresión).
+El mismo método del apartado 3.17 se aplicó a los trece visualizadores: la estadística de cada uno se implementó con **Claude Code** y se revisó comparándola con cómo resuelve ese mismo gráfico una herramienta establecida (Orange, Power BI, y matplotlib/seaborn para los convenios de histograma y de banda de regresión).
 
 Las correcciones que salieron de ese contraste son, casi todas, del mismo tipo: **codificaciones visuales que no eran proporcionales a la magnitud que decían representar**. Merece la pena listarlas porque son justo los errores que un gráfico oculta bien:
 
